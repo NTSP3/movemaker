@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from collections import OrderedDict, deque
 from datetime import datetime
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
-    Qt, QSize, QRect, QObject, Signal, QRunnable, QThreadPool,
+    Qt, QSize, QRect, QPointF, QObject, Signal, QRunnable, QThreadPool,
     QCollator, QTimer, QEvent, QFileSystemWatcher, QMimeDatabase
 )
 from PySide6.QtGui import (
@@ -46,28 +47,52 @@ INITIAL_ZOOM: int = 160
 MIN_ZOOM: int = 80
 MAX_ZOOM: int = 512
 MIN_GAP: int = 18
+VIEWER_MAX_PIXELS: int = 16_000_000
 VIDEO_THUMBNAILER: str | None = shutil.which("ffmpegthumbnailer")
 EXIFTOOL: str | None = shutil.which("exiftool")
+VLC: str | None = shutil.which("vlc")
+
+_SIZE_UNITS: dict[str, tuple[int, str]] = {
+    "b": (1, "B"),
+    "kb": (1024, "KB"),
+    "mb": (1024 ** 2, "MB"),
+    "gb": (1024 ** 3, "GB"),
+    "tb": (1024 ** 4, "TB"),
+}
 
 
 # ---[ Classes ]--- #
 class VERSION:
     MAJOR: int = 0
-    MINOR: int = 5
-    PATCH: int = 3
+    MINOR: int = 6
+    PATCH: int = 0
     VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
     IDENTIFIER: str = "-alpha"
-    CODENAME: str = "+Pexel"
+    CODENAME: str = "+Frizz"
     TAG: str = f"{VERSION}{IDENTIFIER}{CODENAME}"
     DATE_OF_LAST_CHANGE: str = "28/12/2026"
-    TIME_OF_LAST_CHANGE: str = "4:05pm"
+    TIME_OF_LAST_CHANGE: str = "6:10pm"
 
 
 class config:
     full_config: dict[str, Any]
+    settings: dict[str, str] = {}
     controls: dict[str, str] = {}
     locations: dict[str, str] = {}
+    unit: str = "mb"
     source_dir: Path
+
+
+# ---[ MIME ]--- #
+_tls = threading.local()
+
+
+def mime_of(path: Path) -> str:
+    db = getattr(_tls, "db", None)
+    if db is None:
+        db = QMimeDatabase()
+        _tls.db = db
+    return db.mimeTypeForFile(str(path)).name()
 
 
 # ---[ Sorting ]--- #
@@ -135,29 +160,61 @@ def format_ts(ts: float) -> str:
         return "?"
 
 
+def format_size(size: int, unit: str) -> str:
+    key = str(unit).strip().casefold()
+    if len(key) <= 2 and key and key[0] in "kmgt":
+        key = key[0] + "b"
+    div, label = _SIZE_UNITS.get(key, _SIZE_UNITS["mb"])
+    if div == 1:
+        return f"{size} {label}"
+    return f"{size / div:.2f} {label}"
+
+
+def normalize_exif(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) >= 19 and text[4] == ":" and text[7] == ":":
+        text = f"{text[:4]}-{text[5:7]}-{text[8:10]}{text[10:]}"
+    return text
+
+
 def exif_datetime(path: Path) -> str | None:
     if _PILImage is not None:
         try:
             with _PILImage.open(path) as img:
                 exif = img.getexif()
                 if exif:
-                    value = exif.get(36867) or exif.get(306)
-                    if value:
-                        if isinstance(value, bytes):
-                            value = value.decode(errors="replace")
-                        return str(value).strip() or None
+                    value = exif.get(306)
+                    try:
+                        exif_ifd = exif.get_ifd(0x8769)
+                    except Exception:
+                        exif_ifd = None
+                    if exif_ifd:
+                        value = exif_ifd.get(36867) or exif_ifd.get(36868) or value
+                    if value is None:
+                        value = exif.get(36867)
+                    if value is not None:
+                        out = normalize_exif(value)
+                        if out:
+                            return out
         except Exception:
             pass
     if EXIFTOOL:
-        try:
-            out = subprocess.run(
-                [EXIFTOOL, "-s3", "-DateTimeOriginal", str(path)],
-                capture_output=True, text=True, timeout=5
-            ).stdout.strip()
-            if out:
-                return out.splitlines()[0]
-        except (OSError, subprocess.SubprocessError):
-            pass
+        for tag in ("DateTimeOriginal", "CreateDate"):
+            try:
+                out = subprocess.run(
+                    [EXIFTOOL, "-s3", "-" + tag, str(path)],
+                    capture_output=True, text=True, timeout=5
+                ).stdout.strip()
+                if out:
+                    result = normalize_exif(out.splitlines()[0])
+                    if result:
+                        return result
+            except (OSError, subprocess.SubprocessError):
+                break
     return None
 
 
@@ -200,8 +257,7 @@ class ThumbnailJob(QRunnable):
 
     def run(self) -> None:
         try:
-            mime = QMimeDatabase().mimeTypeForFile(str(self.path)).name()
-            if mime.startswith("video/"):
+            if mime_of(self.path).startswith("video/"):
                 image = self.video_thumbnail()
             else:
                 reader = QImageReader(str(self.path))
@@ -412,12 +468,213 @@ class TileCanvas(QWidget):
 
 
 # ---[ Fullscreen Viewer ]--- #
-class ImageViewer(QLabel):
+class ImageViewer(QWidget):
+    MAX_SCALE: float = 8.0
+
     def __init__(self):
-        super().__init__("Loading image...")
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        super().__init__()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setStyleSheet("background: #000; color: #aaa;")
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._pixmap: QPixmap | None = None
+        self._message: str = ""
+        self._zoom: float = 1.0
+        self._pan_x: float = 0.0
+        self._pan_y: float = 0.0
+        self._scaled: QPixmap | None = None
+        self._sig: tuple | None = None
+        self._drag: QPointF | None = None
+
+    # ---[ Public ]--- #
+    def show_message(self, text: str) -> None:
+        self._pixmap = None
+        self._scaled = None
+        self._sig = None
+        self._message = text
+        self._reset_view()
+        self.update()
+
+    def set_pixmap(self, pixmap: QPixmap) -> None:
+        self._pixmap = pixmap
+        self._message = ""
+        self._scaled = None
+        self._sig = None
+        self._reset_view()
+        self.update()
+
+    def clear(self) -> None:
+        self._pixmap = None
+        self._message = ""
+        self._scaled = None
+        self._sig = None
+        self._reset_view()
+        self.update()
+
+    def is_zoomed(self) -> bool:
+        return self._zoom > 1.0001
+
+    def zoom_in(self, anchor: QPointF | None = None) -> None:
+        self._zoom_to(self._zoom * 1.25, anchor)
+
+    def zoom_out(self, anchor: QPointF | None = None) -> None:
+        if self._zoom <= 1.0:
+            return
+        self._zoom_to(self._zoom / 1.25, anchor)
+
+    def reset_zoom(self) -> None:
+        if self._pixmap is None:
+            return
+        self._reset_view()
+        self._scaled = None
+        self._sig = None
+        self.update()
+
+    def pan_by(self, dx: float, dy: float) -> None:
+        if not self.is_zoomed() or self._pixmap is None:
+            return
+        self._pan_x += dx
+        self._pan_y += dy
+        self._clamp()
+        self.update()
+
+    # ---[ Internals ]--- #
+    def _reset_view(self) -> None:
+        self._zoom = 1.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._drag = None
+        self.unsetCursor()
+
+    def _fit(self) -> float:
+        if self._pixmap is None:
+            return 1.0
+        pw, ph = self._pixmap.width(), self._pixmap.height()
+        w, h = self.width(), self.height()
+        if pw <= 0 or ph <= 0 or w <= 0 or h <= 0:
+            return 1.0
+        return min(w / pw, h / ph)
+
+    def _clamp(self) -> None:
+        if self._pixmap is None:
+            return
+        fit = self._fit()
+        s_w = self._pixmap.width() * fit * self._zoom
+        s_h = self._pixmap.height() * fit * self._zoom
+        mx = max(0.0, (s_w - self.width()) / 2.0)
+        my = max(0.0, (s_h - self.height()) / 2.0)
+        self._pan_x = max(-mx, min(mx, self._pan_x))
+        self._pan_y = max(-my, min(my, self._pan_y))
+
+    def _zoom_to(self, z: float, anchor: QPointF | None) -> None:
+        if self._pixmap is None:
+            return
+        if z < 1.0:
+            z = 1.0
+        if z == self._zoom:
+            return
+        fit = self._fit()
+        pw, ph = self._pixmap.width(), self._pixmap.height()
+        scale = fit * z
+        if z > self._zoom and (scale > self.MAX_SCALE or pw * ph * scale * scale > VIEWER_MAX_PIXELS):
+            return
+        w, h = self.width(), self.height()
+        old_scale = fit * self._zoom
+        s_w, s_h = pw * old_scale, ph * old_scale
+        n_w, n_h = pw * fit * z, ph * fit * z
+        ax, ay = (anchor.x(), anchor.y()) if anchor is not None else (w / 2.0, h / 2.0)
+        tx = (w - s_w) / 2.0 + self._pan_x
+        ty = (h - s_h) / 2.0 + self._pan_y
+        if old_scale > 0:
+            ux = (ax - tx) / old_scale
+            uy = (ay - ty) / old_scale
+        else:
+            ux = uy = 0.0
+        self._pan_x = (ax - ux * fit * z) - (w - n_w) / 2.0
+        self._pan_y = (ay - uy * fit * z) - (h - n_h) / 2.0
+        self._zoom = z
+        self._scaled = None
+        self._sig = None
+        self._clamp()
+        self.update()
+
+    def _ensure_scaled(self) -> QPixmap | None:
+        pm = self._pixmap
+        if pm is None or pm.isNull():
+            return None
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        sig = (pm.cacheKey(), w, h, self._zoom)
+        if self._scaled is not None and self._sig == sig:
+            return self._scaled
+        fit = self._fit()
+        tw = max(1, int(round(pm.width() * fit * self._zoom)))
+        th = max(1, int(round(pm.height() * fit * self._zoom)))
+        if tw == pm.width() and th == pm.height():
+            scaled = pm
+        else:
+            scaled = pm.scaled(
+                tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation
+            )
+        self._scaled = scaled
+        self._sig = sig
+        return scaled
+
+    # ---[ Qt events ]--- #
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), Qt.GlobalColor.black)
+        scaled = self._ensure_scaled()
+        if scaled is None:
+            if self._message:
+                painter.setPen(QColor(170, 170, 170))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._message)
+            return
+        w, h = self.width(), self.height()
+        x = (w - scaled.width()) / 2.0 + self._pan_x
+        y = (h - scaled.height()) / 2.0 + self._pan_y
+        painter.drawPixmap(int(round(x)), int(round(y)), scaled)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._scaled = None
+        self._sig = None
+        self._clamp()
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if event.angleDelta().y() > 0:
+                self.zoom_in(event.position())
+            else:
+                self.zoom_out(event.position())
+            event.accept()
+        else:
+            event.ignore()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.is_zoomed():
+            self._drag = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is not None:
+            pos = event.position()
+            self.pan_by(pos.x() - self._drag.x(), pos.y() - self._drag.y())
+            self._drag = pos
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.unsetCursor()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
 
 # ---[ Main Window ]--- #
@@ -427,7 +684,10 @@ class MoveMakerWindow(QMainWindow):
         self.root_dir = config.source_dir
         self.current_dir = self.root_dir
         self.controls, self.locations = config.controls, config.locations
-        self._location_paths = {k: Path(v).expanduser() for k, v in self.locations.items()}
+        self._location_paths: dict[str, Path] = {
+            str(k).casefold(): Path(v).expanduser()
+            for k, v in self.locations.items() if len(str(k)) == 1
+        }
         self.file_queue: deque[Path] = deque()
         self.history: list[tuple[Path, Path]] = []
         self.full_entries: list[tuple] = []
@@ -440,14 +700,12 @@ class MoveMakerWindow(QMainWindow):
         self.viewer_cache: OrderedDict[tuple, QImage] = OrderedDict()
         self.viewer_pending: set[tuple] = set()
         self.viewer_key: tuple | None = None
-        self.viewer_image: QImage | None = None
         self.viewer_active = self.ready = False
         self.restore_maximized = True
         self.restore_geometry = self.geometry()
         self.zoom_size = INITIAL_ZOOM
         self.selected: set[Path] = set()
         self.anchor_index = -1
-        self.mime_db = QMimeDatabase()
 
         self._bound_keys: set[str] = set()
         self._key_dispatch: dict[str, Any] = {}
@@ -466,6 +724,7 @@ class MoveMakerWindow(QMainWindow):
         self.thumb_timer.setInterval(30)
         self.thumb_timer.timeout.connect(self.load_visible_thumbnails)
         self._build_ui()
+        self._viewer_target = self._viewer_target_size()
         QApplication.instance().installEventFilter(self)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self.directory_changed)
@@ -495,9 +754,8 @@ class MoveMakerWindow(QMainWindow):
     # ---[ Key Maps ]--- #
     def _init_key_maps(self) -> None:
         keys = {str(v).casefold() for v in self.controls.values()}
-        keys.update(str(k).casefold() for k in self.locations if len(str(k)) == 1)
+        keys.update(self._location_paths)
         self._bound_keys = keys
-        dispatch: dict[str, Any] = {}
         mapping = {
             "stop": self.close,
             "view": self.view_next,
@@ -506,10 +764,10 @@ class MoveMakerWindow(QMainWindow):
             "properties": self.show_properties,
             "directory_toggle": self.toggle_dirs,
         }
-        for name, handler in mapping.items():
-            if name in self.controls:
-                dispatch[str(self.controls[name]).casefold()] = handler
-        self._key_dispatch = dispatch
+        self._key_dispatch = {
+            str(self.controls[name]).casefold(): handler
+            for name, handler in mapping.items() if name in self.controls
+        }
 
     # ---[ User Interface ]--- #
     def _build_ui(self) -> None:
@@ -584,16 +842,20 @@ class MoveMakerWindow(QMainWindow):
         if event.type() != QEvent.Type.KeyPress:
             return super().eventFilter(watched, event)
         key, modifiers = event.key(), event.modifiers()
-        if self.viewer_active and key == Qt.Key.Key_Escape:
-            self.close_viewer()
-            return True
-        if not self.viewer_active and key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
+        ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        if self.viewer_active:
+            text = event.text().casefold()
+            handled = self._viewer_key(key, modifiers, ctrl, text)
+            if handled is not None:
+                return handled
+            return super().eventFilter(watched, event)
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
             columns = max(1, (self.canvas.width() + MIN_GAP) // (self.canvas.tile_width + MIN_GAP))
             delta = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1,
                      Qt.Key.Key_Up: -columns, Qt.Key.Key_Down: columns}[key]
             self.step_selection(delta, bool(modifiers & Qt.KeyboardModifier.ShiftModifier))
             return True
-        if modifiers & Qt.KeyboardModifier.ControlModifier:
+        if ctrl:
             if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
                 self.change_zoom(1)
                 return True
@@ -610,11 +872,42 @@ class MoveMakerWindow(QMainWindow):
                 return True
         return super().eventFilter(watched, event)
 
+    def _viewer_key(self, key: int, modifiers, ctrl: bool, text: str) -> bool | None:
+        v = self.viewer
+        if key == Qt.Key.Key_Escape:
+            self.close_viewer()
+            return True
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            if v.is_zoomed():
+                step = max(32, v.width() // 10)
+                v.pan_by(step if key == Qt.Key.Key_Left else -step, 0)
+            else:
+                self.viewer_neighbors(-1 if key == Qt.Key.Key_Left else 1)
+            return True
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            if v.is_zoomed():
+                step = max(32, v.height() // 10)
+                v.pan_by(0, step if key == Qt.Key.Key_Up else -step)
+            return True
+        if ctrl:
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                v.zoom_in()
+                return True
+            if key == Qt.Key.Key_Minus:
+                v.zoom_out()
+                return True
+            if key == Qt.Key.Key_0:
+                v.reset_zoom()
+                return True
+        if modifiers == Qt.KeyboardModifier.NoModifier and len(text) == 1 and text in self._bound_keys:
+            return True
+        return None
+
     def handle_key(self, key: str) -> None:
         handler = self._key_dispatch.get(key)
         if handler is not None:
             handler()
-        elif len(key) == 1 and key in self.locations:
+        elif key in self._location_paths:
             self.move_next(key)
 
     def step_selection(self, delta: int, extend: bool = False) -> None:
@@ -753,15 +1046,12 @@ class MoveMakerWindow(QMainWindow):
                 created = st.st_ctime
             self.log(f"Properties: {path.name}")
             self.log(f"   Path: {path}")
-            self.log(f"   Size: {st.st_size} bytes")
+            self.log(f"   Size: {format_size(st.st_size, config.unit)}")
             self.log(f"   Created: {format_ts(created)}")
             self.log(f"   Modified: {format_ts(st.st_mtime)}")
-            if path.is_file():
-                mime = self.mime_db.mimeTypeForFile(str(path)).name()
-                if mime.startswith("image/"):
-                    taken = exif_datetime(path)
-                    if taken:
-                        self.log(f"   Photo taken: {taken}")
+            if path.is_file() and mime_of(path).startswith("image/"):
+                taken = exif_datetime(path)
+                self.log(f"   Photo taken: {taken if taken else '(none)'}")
             self.log("")
 
     # ---[ File Operations ]--- #
@@ -927,7 +1217,7 @@ class MoveMakerWindow(QMainWindow):
         if path in self.entry_paths:
             self.canvas.set_thumbnail(path, image)
 
-    # ---[ Fullscreen Viewer ]--- #
+    # ---[ Viewer ]--- #
     def screen_size(self) -> QSize:
         screen = QApplication.primaryScreen()
         if screen is None:
@@ -935,94 +1225,87 @@ class MoveMakerWindow(QMainWindow):
         rect, ratio = screen.geometry(), screen.devicePixelRatio()
         return QSize(int(rect.width() * ratio), int(rect.height() * ratio))
 
+    def _viewer_target_size(self) -> QSize:
+        s = self.screen_size()
+        area = s.width() * s.height()
+        factor = min(2.0, (VIEWER_MAX_PIXELS / area) ** 0.5) if area > 0 else 2.0
+        return QSize(int(s.width() * factor), int(s.height() * factor))
+
     def queue_viewer_load(self, path: Path, key: tuple) -> None:
         if key in self.viewer_cache or key in self.viewer_pending:
             return
         self.viewer_pending.add(key)
-        self.pool.start(ViewerJob(path, key, self.screen_size(), self.signals), 10)
+        self.pool.start(ViewerJob(path, key, self._viewer_target, self.signals), 10)
 
     def prefetch_viewer(self) -> None:
         if self.file_queue:
             path = self.file_queue[0]
-            if not self.mime_db.mimeTypeForFile(str(path)).name().startswith("video/"):
+            if not mime_of(path).startswith("video/"):
                 key = self.file_key(path)
                 if key is not None:
                     self.queue_viewer_load(path, key)
 
-    def show_file(self, path: Path) -> None:
-        if not path.is_file():
-            self.log(f"File is no longer available: {path.name}")
-            return
-        try:
-            mime = self.mime_db.mimeTypeForFile(
-                str(path), QMimeDatabase.MatchMode.MatchDefault
-            ).name()
-        except (OSError, RuntimeError) as error:
-            self.log(f"Cannot identify {path.name}: {error}")
-            return
-        if mime.startswith("video/"):
-            player = shutil.which("vlc")
-            if not player:
-                self.log("VLC is not installed or is not on PATH.")
-            else:
-                try:
-                    subprocess.Popen([player, str(path)], stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
-                except OSError as error:
-                    self.log(f"Could not start VLC: {error}")
-            return
-        if not mime.startswith("image/"):
-            self.log(f"Unsupported file type: {mime} ({path.name})")
-            return
+    def view_image(self, path: Path) -> None:
         key = self.file_key(path)
         if key is None:
             self.log(f"File is no longer available: {path.name}")
             return
-        if not self.viewer_active:
+        first = not self.viewer_active
+        if first:
             self.restore_maximized = self.isMaximized()
             self.restore_geometry = self.geometry()
-        self.viewer_active, self.viewer_key = True, key
-        self.stack.setCurrentWidget(self.viewer)
-        self.viewer_image = self.viewer_cache.get(key)
-        if self.viewer_image is None:
-            self.viewer_image = self.thumbnail_cache.get(key)
-        self.viewer.setText("Loading image..." if self.viewer_image is None else "")
-        self.update_viewer()
-        self.showFullScreen()
-        self.raise_()
-        self.activateWindow()
+            self.viewer_active = True
+            self.stack.setCurrentWidget(self.viewer)
+            self.showFullScreen()
+            self.raise_()
+            self.activateWindow()
+        self.viewer_key = key
+        image = self.viewer_cache.get(key)
+        if image is None:
+            image = self.thumbnail_cache.get(key)
+        if image is not None:
+            self.viewer.set_pixmap(QPixmap.fromImage(image))
+        else:
+            self.viewer.show_message("Loading image...")
         self.queue_viewer_load(path, key)
-        QTimer.singleShot(0, lambda: (self.viewer.setFocus(Qt.FocusReason.ActiveWindowFocusReason), self.activateWindow()))
+        if first:
+            QTimer.singleShot(0, lambda: (self.viewer.setFocus(Qt.FocusReason.ActiveWindowFocusReason), self.activateWindow()))
+
+    def viewer_neighbors(self, direction: int) -> None:
+        files = [entry[0] for entry in self.entries if not entry[1]]
+        if not files:
+            return
+        current = Path(self.viewer_key[0]) if self.viewer_key else None
+        try:
+            index = files.index(current)
+        except ValueError:
+            index = -1 if direction > 0 else len(files)
+        index += direction
+        while 0 <= index < len(files):
+            candidate = files[index]
+            if mime_of(candidate).startswith("image/"):
+                self.view_image(candidate)
+                return
+            index += direction
 
     def viewer_finished(self, key: tuple, image: QImage) -> None:
         self.viewer_pending.discard(key)
         if image.isNull():
             if self.viewer_active and self.viewer_key == key:
-                self.viewer.setText("Unable to load image")
+                self.viewer.show_message("Unable to load image")
             return
         self.viewer_cache[key] = image
         self.viewer_cache.move_to_end(key)
         while len(self.viewer_cache) > VIEW_CACHE_LIMIT:
             self.viewer_cache.popitem(last=False)
         if self.viewer_active and self.viewer_key == key:
-            self.viewer_image = image
-            self.update_viewer()
-
-    def update_viewer(self) -> None:
-        if self.viewer_image is None:
-            return
-        pixmap = QPixmap.fromImage(self.viewer_image)
-        self.viewer.setPixmap(pixmap.scaled(
-            self.viewer.size(), Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.FastTransformation
-        ))
+            self.viewer.set_pixmap(QPixmap.fromImage(image))
 
     def close_viewer(self) -> None:
         if not self.viewer_active:
             return
         self.viewer_active = False
-        self.viewer_key = self.viewer_image = None
+        self.viewer_key = None
         self.viewer.clear()
         self.stack.setCurrentWidget(self.pages)
         self.pages.setVisible(True)
@@ -1040,6 +1323,31 @@ class MoveMakerWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
         self.canvas.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+    def play_video(self, path: Path) -> None:
+        if not VLC:
+            self.log("VLC is not installed or is not on PATH.")
+            return
+        try:
+            subprocess.Popen([VLC, str(path)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as error:
+            self.log(f"Could not start VLC: {error}")
+            return
+        self.log(f"Opened VLC with {path.name}")
+
+    def show_file(self, path: Path) -> None:
+        if not path.is_file():
+            self.log(f"File is no longer available: {path.name}")
+            return
+        mime = mime_of(path)
+        if mime.startswith("video/"):
+            self.play_video(path)
+        elif mime.startswith("image/"):
+            self.view_image(path)
+        else:
+            self.log(f"Unsupported file type: {mime} ({path.name})")
 
     # ---[ Zoom / Layout ]--- #
     def _apply_zoom(self) -> None:
@@ -1062,8 +1370,6 @@ class MoveMakerWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.reflow()
-        if self.viewer_active:
-            self.update_viewer()
 
     # ---[ Lifecycle ]--- #
     def closeEvent(self, event) -> None:
@@ -1079,6 +1385,8 @@ def main() -> int:
     try:
         with CONFIG_FILE.open("rb") as file:
             config.full_config = tomllib.load(file)
+        config.settings = config.full_config.get("settings", {}) or {}
+        config.unit = str(config.settings.get("unit", "mb"))
         config.controls = config.full_config["controls"]
         config.locations = config.full_config["locations"]
         config.source_dir = Path(config.locations["source_dir"]).expanduser().resolve()
