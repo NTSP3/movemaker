@@ -25,7 +25,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QImage, QImageReader, QPixmap, QPalette, QColor, QPainter,
-    QFontDatabase, QFontMetrics, QTextCursor
+    QFont, QFontDatabase, QFontMetrics, QTextCharFormat, QTextCursor
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -60,27 +60,59 @@ _SIZE_UNITS: dict[str, tuple[int, str]] = {
     "tb": (1024 ** 4, "TB"),
 }
 
+# Standard 16-color palette (ANSI-ish). Values tuned for dark backgrounds.
+_COLOR_HEX: dict[str, str] = {
+    "black": "#000000",
+    "red": "#cc0000",
+    "green": "#4e9a06",
+    "yellow": "#c4a000",
+    "brown": "#c4a000",
+    "blue": "#3465a4",
+    "magenta": "#75507b",
+    "purple": "#ad7fa8",
+    "cyan": "#06989a",
+    "white": "#d3d7cf",
+    "light_black": "#555753",
+    "gray": "#555753",
+    "grey": "#555753",
+    "light_red": "#ef2929",
+    "light_green": "#8ae234",
+    "light_yellow": "#fce94f",
+    "light_blue": "#729fcf",
+    "light_magenta": "#ad7fa8",
+    "light_purple": "#ad7fa8",
+    "light_cyan": "#34e2e2",
+    "light_white": "#eeeeec",
+}
+
+_DEFAULT_FG: str = _COLOR_HEX["white"]
+
 
 # ---[ Classes ]--- #
 class VERSION:
     MAJOR: int = 0
-    MINOR: int = 6
-    PATCH: int = 3
+    MINOR: int = 7
+    PATCH: int = 1
     VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
     IDENTIFIER: str = "-beta"
-    CODENAME: str = "+ABSOLUTEFrizz"
+    CODENAME: str = "+AbsoluteFrizz"
     TAG: str = f"{VERSION}{IDENTIFIER}{CODENAME}"
     DATE_OF_LAST_CHANGE: str = "28/12/2026"
-    TIME_OF_LAST_CHANGE: str = "8:16pm"
+    TIME_OF_LAST_CHANGE: str = "9:46pm"
 
 
 class config:
     full_config: dict[str, Any]
-    settings: dict[str, str] = {}
+    settings: dict[str, Any] = {}
     controls: dict[str, str] = {}
     locations: dict[str, str] = {}
     unit: str = "mb"
     source_dir: Path
+    trash_dir: Path | None = None
+    foreground: dict[str, str] = {}
+    background: dict[str, str] = {}
+    collision_handling: bool = True
+    display_colors: bool = False
 
 
 # ---[ Signals ]--- #
@@ -92,6 +124,50 @@ def _emit(signal, *args) -> None:
         signal.emit(*args)
     except RuntimeError:
         pass
+
+
+# ---[ Color Helpers ]--- #
+def _resolve_color(spec: str | None) -> tuple[str | None, bool]:
+    """Resolve a foreground color spec to (hex, is_bold)."""
+    if not spec:
+        return None, False
+    text = str(spec).strip().casefold()
+    bold = False
+    if text.startswith("bold_"):
+        bold = True
+        text = text[5:]
+    return _COLOR_HEX.get(text), bold
+
+
+def _resolve_bg_color(spec: str | None) -> str | None:
+    """Resolve a background color spec to hex. Bold prefix is ignored."""
+    if not spec:
+        return None
+    text = str(spec).strip().casefold()
+    if text.startswith("bold_"):
+        text = text[5:]
+    return _COLOR_HEX.get(text)
+
+
+def _lookup_color(colors: dict[str, str], dir_key: str | None, category: str) -> str | None:
+    """Per-directory color overrides the operation color."""
+    if dir_key and dir_key in colors:
+        return colors[dir_key]
+    if category in colors:
+        return colors[category]
+    return None
+
+
+def _normalize_color_section(section: Any) -> dict[str, str]:
+    """Merge [[foreground]] array-of-tables or plain dict into a flat map."""
+    result: dict[str, Any] = {}
+    if isinstance(section, dict):
+        result.update(section)
+    elif isinstance(section, list):
+        for item in section:
+            if isinstance(item, dict):
+                result.update(item)
+    return {str(k).casefold(): str(v) for k, v in result.items()}
 
 
 # ---[ MIME ]--- #
@@ -130,6 +206,35 @@ def move_path(source: Path, destination: Path) -> None:
         if os.path.lexists(destination):
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination))
         shutil.move(str(source), str(destination))
+
+
+def files_identical(a: Path, b: Path) -> bool:
+    """Compare file contents. Fast size check first, then chunked read."""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        chunk = 65536
+        with a.open("rb") as fa, b.open("rb") as fb:
+            while True:
+                ba = fa.read(chunk)
+                bb = fb.read(chunk)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def numbered_path(directory: Path, name: str) -> Path:
+    """Find a free path by inserting (n) before the extension(s)."""
+    base, extension = split_name(name)
+    n = 1
+    while True:
+        candidate = directory / f"{base}({n}){extension}"
+        if not os.path.lexists(candidate):
+            return candidate
+        n += 1
 
 
 def directory_stamp(directory: Path) -> tuple | None:
@@ -749,13 +854,29 @@ class MoveMakerWindow(QMainWindow):
         self.log("MoveMaker")
         self.log(f"Version {VERSION.TAG}")
         self.log(f"Last modified on {VERSION.DATE_OF_LAST_CHANGE} at {VERSION.TIME_OF_LAST_CHANGE}")
+        self.log("")
         self.log(f"Source directory: {self.root_dir}")
+        self.log(f"Trash directory: {config.trash_dir if config.trash_dir else '(not configured)'}")
+        self.log(f"Collision handling: {'enabled' if config.collision_handling else 'disabled'}")
+        self.log("")
         self.log("Controls:")
         for name, key in self.controls.items():
             self.log(f"   {name}: {key}")
+        self.log("")
         self.log("Locations:")
         for key, path in self.locations.items():
             self.log(f"   {key}: {path}")
+        if config.display_colors:
+            self.log("")
+            self.log("Colors:")
+            if config.foreground:
+                self.log("   foreground:")
+                for k, v in config.foreground.items():
+                    self.log(f"      {k}: {v}")
+            if config.background:
+                self.log("   background:")
+                for k, v in config.background.items():
+                    self.log(f"      {k}: {v}")
         self.log("")
         QTimer.singleShot(0, self.start_scan)
         QTimer.singleShot(0, lambda: self.canvas.setFocus(Qt.FocusReason.ActiveWindowFocusReason))
@@ -769,6 +890,7 @@ class MoveMakerWindow(QMainWindow):
             "stop": self.close,
             "view": self.view_next,
             "undo": self.undo_move,
+            "delete": self.delete_next,
             "refresh": self.start_scan,
             "properties": self.show_properties,
             "directory_toggle": self.toggle_dirs,
@@ -854,10 +976,31 @@ class MoveMakerWindow(QMainWindow):
         self.resize(1200, 800)
         self._apply_zoom()
 
-    def log(self, message: str) -> None:
-        self.console.appendPlainText(message)
-        cursor = self.console.textCursor()
+    def log(self, message: str, category: str = "info", dir_key: str | None = None) -> None:
+        fg_spec = _lookup_color(config.foreground, dir_key, category)
+        bg_spec = _lookup_color(config.background, dir_key, category)
+        fg_hex, bold = _resolve_color(fg_spec)
+        bg_hex = _resolve_bg_color(bg_spec)
+        if fg_hex is None:
+            fg_hex = _DEFAULT_FG
+
+        # Use QTextCursor + QTextCharFormat: QPlainTextEdit reliably
+        # renders QTextCharFormat (foreground, background, weight),
+        # whereas appendHtml silently drops CSS styles in plain-text
+        # documents. maximumBlockCount still trims old lines.
+        cursor = QTextCursor(self.console.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
+        if self.console.toPlainText():
+            cursor.insertText("\n")
+
+        fmt = QTextCharFormat()
+        fmt.setForeground(QColor(fg_hex))
+        if bold:
+            fmt.setFontWeight(QFont.Weight.Bold)
+        if bg_hex:
+            fmt.setBackground(QColor(bg_hex))
+
+        cursor.insertText(message if message else " ", fmt)
         self.console.setTextCursor(cursor)
         self.console.ensureCursorVisible()
 
@@ -1012,7 +1155,7 @@ class MoveMakerWindow(QMainWindow):
         if token != self.scan_token:
             return
         if error:
-            self.log(f"Scan failed: {error}")
+            self.log(f"Scan failed: {error}", "error")
             if self.current_dir != self.root_dir and not self.current_dir.is_dir():
                 self.current_dir = self.current_dir.parent
                 self.start_scan()
@@ -1044,7 +1187,7 @@ class MoveMakerWindow(QMainWindow):
         if is_dir:
             resolved = path.resolve()
             if resolved != self.root_dir and self.root_dir not in resolved.parents:
-                self.log("Cannot browse outside the source directory.")
+                self.log("Cannot browse outside the source directory.", "error")
                 return
             self.current_dir = resolved
             self.start_scan()
@@ -1060,26 +1203,26 @@ class MoveMakerWindow(QMainWindow):
         if not paths and self.file_queue:
             paths = [self.file_queue[0]]
         if not paths:
-            self.log("No file selected.")
+            self.log("No file selected.", "error")
             return
         for path in paths:
             try:
                 st = path.stat()
             except OSError as error:
-                self.log(f"Cannot stat {path.name}: {error}")
+                self.log(f"Cannot stat {path.name}: {error}", "error")
                 continue
             created = getattr(st, "st_birthtime", None)
             if created is None:
                 created = st.st_ctime
-            self.log(f"Properties: {path.name}")
-            self.log(f"   Path: {path}")
-            self.log(f"   Size: {format_size(st.st_size, config.unit)}")
-            self.log(f"   Created: {format_ts(created)}")
-            self.log(f"   Modified: {format_ts(st.st_mtime)}")
+            self.log(f"Properties: {path.name}", "properties")
+            self.log(f"   Path: {path}", "properties")
+            self.log(f"   Size: {format_size(st.st_size, config.unit)}", "properties")
+            self.log(f"   Created: {format_ts(created)}", "properties")
+            self.log(f"   Modified: {format_ts(st.st_mtime)}", "properties")
             if path.is_file() and mime_of(path).startswith("image/"):
                 taken = exif_datetime(path)
-                self.log(f"   Photo taken: {taken if taken else '(none)'}")
-            self.log("")
+                self.log(f"   Photo taken: {taken if taken else '(none)'}", "properties")
+            self.log("", "properties")
 
     # ---[ File Operations ]--- #
     def file_key(self, path: Path) -> tuple | None:
@@ -1092,30 +1235,49 @@ class MoveMakerWindow(QMainWindow):
     def move_next(self, key: str) -> None:
         selected_files = [entry[0] for entry in self.entries if entry[0] in self.selected and not entry[1]]
         if not self.ready or (not selected_files and not self.file_queue):
-            self.log("Directory is loading or no files remain.")
+            self.log("Directory is loading or no files remain.", "error")
             return
         if len(selected_files) > 1:
             self.move_selected(key, selected_files)
             return
         source = selected_files[0] if selected_files else self.file_queue[0]
         destination_dir = self._location_paths[key]
-        destination = destination_dir / source.name
         if not destination_dir.is_dir():
-            self.log(f"Not a directory: {destination_dir}")
+            self.log(f"Not a directory: {destination_dir}", "error")
             return
         if not os.path.lexists(source):
-            self.log(f"File is no longer available: {source.name}")
+            self.log(f"File is no longer available: {source.name}", "error")
             self.scan_token += 1
             self.remove_entry(source)
             self.update_count()
             return
+        destination = destination_dir / source.name
+        renamed = False
+        if os.path.lexists(destination):
+            if not config.collision_handling:
+                self.log(f"Already exists: {destination.name}", "error")
+                return
+            if files_identical(source, destination):
+                self.log(f"Identical file at destination: {source.name} (deleting source)", "delete")
+                if self.move_to_trash(source):
+                    self.scan_token += 1
+                    try:
+                        self.file_queue.remove(source)
+                    except ValueError:
+                        pass
+                    self.remove_entry(source)
+                    self.update_count()
+                    self.prefetch_viewer()
+                return
+            destination = numbered_path(destination_dir, source.name)
+            renamed = True
         try:
             move_path(source, destination)
         except FileExistsError:
-            self.log(f"Already exists: {destination.name}")
+            self.log(f"Already exists: {destination.name}", "error")
             return
         except OSError as error:
-            self.log(f"Move failed: {error}")
+            self.log(f"Move failed: {error}", "error")
             return
         # Invalidate any in-flight scans started before this move. Their
         # results would otherwise overwrite local state with a pre-move
@@ -1128,39 +1290,131 @@ class MoveMakerWindow(QMainWindow):
         self.history.append((source, destination))
         self.remove_entry(source)
         self.update_count()
-        self.log(f"Moved {source.name} into {destination_dir}")
+        if renamed:
+            self.log(f"Moved {source.name} -> {destination.name} into {destination_dir}", "move", key)
+        else:
+            self.log(f"Moved {source.name} into {destination_dir}", "move", key)
         self.prefetch_viewer()
 
     def move_selected(self, key: str, paths: list[Path]) -> None:
         destination_dir = self._location_paths[key]
         if not destination_dir.is_dir():
-            self.log(f"Not a directory: {destination_dir}")
+            self.log(f"Not a directory: {destination_dir}", "error")
             return
         self.scan_token += 1
         moved_paths = []
         for source in paths:
             if not os.path.lexists(source):
-                self.log(f"File is no longer available: {source.name}")
+                self.log(f"File is no longer available: {source.name}", "error")
                 self.selected.discard(source)
                 continue
             destination = destination_dir / source.name
+            renamed = False
+            if os.path.lexists(destination):
+                if not config.collision_handling:
+                    self.log(f"Already exists: {destination.name}", "error")
+                    continue
+                if files_identical(source, destination):
+                    self.log(f"Identical file at destination: {source.name} (deleting source)", "delete")
+                    if self.move_to_trash(source):
+                        moved_paths.append(source)
+                        self.selected.discard(source)
+                    continue
+                destination = numbered_path(destination_dir, source.name)
+                renamed = True
             try:
                 move_path(source, destination)
             except FileExistsError:
-                self.log(f"Already exists: {destination.name}")
+                self.log(f"Already exists: {destination.name}", "error")
                 continue
             except OSError as error:
-                self.log(f"Move failed for {source.name}: {error}")
+                self.log(f"Move failed for {source.name}: {error}", "error")
                 continue
             self.history.append((source, destination))
             moved_paths.append(source)
             self.selected.discard(source)
-            self.log(f"Moved {source.name} into {destination_dir}")
+            if renamed:
+                self.log(f"Moved {source.name} -> {destination.name} into {destination_dir}", "move", key)
+            else:
+                self.log(f"Moved {source.name} into {destination_dir}", "move", key)
         if moved_paths:
             self.scan_token += 1
             moved = set(moved_paths)
             self.file_queue = deque(path for path in self.file_queue if path not in moved)
             self.remove_entries(moved_paths)
+            self.update_count()
+            self.canvas.update()
+            self.update_watches()
+            self.schedule_thumbnails()
+            self.prefetch_viewer()
+
+    def move_to_trash(self, source: Path) -> bool:
+        trash_dir = config.trash_dir
+        if trash_dir is None:
+            self.log("Trash directory is not configured.", "error")
+            return False
+        if not trash_dir.is_dir():
+            self.log(f"Trash directory does not exist: {trash_dir}", "error")
+            return False
+        destination = trash_dir / source.name
+        if os.path.lexists(destination):
+            self.log(f"Already exists in trash: {destination.name}", "delete")
+            return False
+        try:
+            move_path(source, destination)
+        except FileExistsError:
+            self.log(f"Already exists in trash: {destination.name}", "delete")
+            return False
+        except OSError as error:
+            self.log(f"Delete failed: {error}", "error")
+            return False
+        self.history.append((source, destination))
+        self.log(f"Deleted {source.name}", "delete")
+        return True
+
+    def delete_next(self) -> None:
+        selected_files = [entry[0] for entry in self.entries if entry[0] in self.selected and not entry[1]]
+        if not self.ready or (not selected_files and not self.file_queue):
+            self.log("Directory is loading or no files remain.", "error")
+            return
+        if len(selected_files) > 1:
+            self.delete_selected(selected_files)
+            return
+        source = selected_files[0] if selected_files else self.file_queue[0]
+        if not os.path.lexists(source):
+            self.log(f"File is no longer available: {source.name}", "error")
+            self.scan_token += 1
+            self.remove_entry(source)
+            self.update_count()
+            return
+        if not self.move_to_trash(source):
+            return
+        self.scan_token += 1
+        try:
+            self.file_queue.remove(source)
+        except ValueError:
+            pass
+        self.selected.discard(source)
+        self.remove_entry(source)
+        self.update_count()
+        self.prefetch_viewer()
+
+    def delete_selected(self, paths: list[Path]) -> None:
+        self.scan_token += 1
+        deleted = []
+        for source in paths:
+            if not os.path.lexists(source):
+                self.log(f"File is no longer available: {source.name}", "error")
+                self.selected.discard(source)
+                continue
+            if self.move_to_trash(source):
+                deleted.append(source)
+                self.selected.discard(source)
+        if deleted:
+            self.scan_token += 1
+            deleted_set = set(deleted)
+            self.file_queue = deque(path for path in self.file_queue if path not in deleted_set)
+            self.remove_entries(deleted)
             self.update_count()
             self.canvas.update()
             self.update_watches()
@@ -1178,29 +1432,44 @@ class MoveMakerWindow(QMainWindow):
 
     def undo_move(self) -> None:
         if not self.history:
-            self.log("Nothing to undo.")
+            self.log("Nothing to undo.", "undo")
             return
         original, moved = self.history[-1]
+        if not os.path.lexists(moved):
+            self.log(f"Cannot undo: source no longer exists: {moved.name}", "error")
+            self.history.pop()
+            return
+        destination = original
+        if os.path.lexists(original):
+            if files_identical(moved, original):
+                self.log(f"Undo: {original.name} already exists with identical content, nothing to restore", "undo")
+                self.history.pop()
+                return
+            destination = numbered_path(original.parent, original.name)
+            self.log(f"Undo: destination occupied, using {destination.name}", "undo")
         try:
-            move_path(moved, original)
+            move_path(moved, destination)
         except FileExistsError:
-            self.log(f"Cannot undo: destination already exists: {original.name}")
+            self.log(f"Cannot undo: destination already exists: {destination.name}", "error")
             return
         except OSError as error:
-            self.log(f"Undo failed: {error}")
+            self.log(f"Undo failed: {error}", "error")
             return
         self.scan_token += 1
         self.history.pop()
-        if original.parent.resolve() == self.root_dir and original not in self.file_queue:
-            self.file_queue.appendleft(original)
+        if destination.parent.resolve() == self.root_dir and destination not in self.file_queue:
+            self.file_queue.appendleft(destination)
         # Undo must replace the selection with just the restored file.
         # Using .add() leaves prior restored files selected, and the next
         # move would take all of them.
-        self.selected = {original}
-        self.add_entry(original)
+        self.selected = {destination}
+        self.add_entry(destination)
         self.canvas.update()
         self.update_count()
-        self.log(f"Restored: {original.name}")
+        if destination != original:
+            self.log(f"Restored: {destination.name} (renamed from {original.name})", "undo")
+        else:
+            self.log(f"Restored: {destination.name}", "undo")
         self.prefetch_viewer()
 
     def add_entry(self, path: Path) -> None:
@@ -1295,7 +1564,7 @@ class MoveMakerWindow(QMainWindow):
     def view_image(self, path: Path) -> None:
         key = self.file_key(path)
         if key is None:
-            self.log(f"File is no longer available: {path.name}")
+            self.log(f"File is no longer available: {path.name}", "error")
             return
         first = not self.viewer_active
         if first:
@@ -1365,20 +1634,20 @@ class MoveMakerWindow(QMainWindow):
 
     def play_video(self, path: Path) -> None:
         if not VLC:
-            self.log("VLC is not installed or is not on PATH.")
+            self.log("VLC is not installed or is not on PATH.", "error")
             return
         try:
             subprocess.Popen([VLC, str(path)], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         except OSError as error:
-            self.log(f"Could not start VLC: {error}")
+            self.log(f"Could not start VLC: {error}", "error")
             return
-        self.log(f"Opened VLC with {path.name}")
+        self.log(f"Opened VLC with {path.name}", "info")
 
     def show_file(self, path: Path) -> None:
         if not path.is_file():
-            self.log(f"File is no longer available: {path.name}")
+            self.log(f"File is no longer available: {path.name}", "error")
             return
         mime = mime_of(path)
         if mime.startswith("video/"):
@@ -1386,7 +1655,7 @@ class MoveMakerWindow(QMainWindow):
         elif mime.startswith("image/"):
             self.view_image(path)
         else:
-            self.log(f"Unsupported file type: {mime} ({path.name})")
+            self.log(f"Unsupported file type: {mime} ({path.name})", "error")
 
     # ---[ Zoom / Layout ]--- #
     def _apply_zoom(self) -> None:
@@ -1437,6 +1706,27 @@ def main() -> int:
         config.controls = config.full_config["controls"]
         config.locations = config.full_config["locations"]
         config.source_dir = Path(config.locations["source_dir"]).expanduser().resolve()
+        config.trash_dir = (Path(config.locations["trash_dir"]).expanduser().resolve()
+                            if "trash_dir" in config.locations else None)
+        collision = config.settings.get("collision_handling", True)
+        if isinstance(collision, str):
+            collision = collision.strip().casefold() in ("true", "1", "yes", "on")
+        config.collision_handling = bool(collision)
+
+        # Color sections. In TOML, [[foreground]] and [[background]]
+        # create top-level arrays of tables (NOT nested under [colors]),
+        # so we look them up at the root first and fall back to a nested
+        # layout if the user wrote it that way instead.
+        colors = config.full_config.get("colors", {}) or {}
+        config.display_colors = bool(colors.get("display", False))
+        fg_raw = config.full_config.get("foreground")
+        if fg_raw is None:
+            fg_raw = colors.get("foreground")
+        bg_raw = config.full_config.get("background")
+        if bg_raw is None:
+            bg_raw = colors.get("background")
+        config.foreground = _normalize_color_section(fg_raw)
+        config.background = _normalize_color_section(bg_raw)
     except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         print(f"Failed to load configuration '{CONFIG_FILE}': {error}")
         return 1
