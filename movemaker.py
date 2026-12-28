@@ -65,10 +65,10 @@ _SIZE_UNITS: dict[str, tuple[int, str]] = {
 class VERSION:
     MAJOR: int = 0
     MINOR: int = 6
-    PATCH: int = 1
+    PATCH: int = 2
     VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
     IDENTIFIER: str = "-alpha"
-    CODENAME: str = "+Frizz"
+    CODENAME: str = "+ABSOLUTEFrizz"
     TAG: str = f"{VERSION}{IDENTIFIER}{CODENAME}"
     DATE_OF_LAST_CHANGE: str = "28/12/2026"
     TIME_OF_LAST_CHANGE: str = "6:10pm"
@@ -802,7 +802,7 @@ class MoveMakerWindow(QMainWindow):
         self.console.setReadOnly(True)
         self.console.setMaximumBlockCount(400)
         self.console.setMinimumHeight(85)
-        self.console.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.console.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.console.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         palette = self.console.palette()
         palette.setColor(QPalette.ColorRole.Base, QColor(20, 20, 20))
@@ -861,6 +861,9 @@ class MoveMakerWindow(QMainWindow):
             handled = self._viewer_key(key, modifiers, ctrl, text)
             if handled is not None:
                 return handled
+            return super().eventFilter(watched, event)
+        # Let the terminal handle its own keys for text selection/copy.
+        if QApplication.focusWidget() is self.console:
             return super().eventFilter(watched, event)
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
             columns = max(1, (self.canvas.width() + MIN_GAP) // (self.canvas.tile_width + MIN_GAP))
@@ -1089,6 +1092,12 @@ class MoveMakerWindow(QMainWindow):
         if not destination_dir.is_dir():
             self.log(f"Not a directory: {destination_dir}")
             return
+        if not os.path.lexists(source):
+            self.log(f"File is no longer available: {source.name}")
+            self.scan_token += 1
+            self.remove_entry(source)
+            self.update_count()
+            return
         try:
             move_path(source, destination)
         except FileExistsError:
@@ -1097,6 +1106,10 @@ class MoveMakerWindow(QMainWindow):
         except OSError as error:
             self.log(f"Move failed: {error}")
             return
+        # Invalidate any in-flight scans started before this move. Their
+        # results would otherwise overwrite local state with a pre-move
+        # snapshot and reintroduce the file we just moved.
+        self.scan_token += 1
         try:
             self.file_queue.remove(source)
         except ValueError:
@@ -1112,8 +1125,13 @@ class MoveMakerWindow(QMainWindow):
         if not destination_dir.is_dir():
             self.log(f"Not a directory: {destination_dir}")
             return
+        self.scan_token += 1
         moved_paths = []
         for source in paths:
+            if not os.path.lexists(source):
+                self.log(f"File is no longer available: {source.name}")
+                self.selected.discard(source)
+                continue
             destination = destination_dir / source.name
             try:
                 move_path(source, destination)
@@ -1128,6 +1146,7 @@ class MoveMakerWindow(QMainWindow):
             self.selected.discard(source)
             self.log(f"Moved {source.name} into {destination_dir}")
         if moved_paths:
+            self.scan_token += 1
             moved = set(moved_paths)
             self.file_queue = deque(path for path in self.file_queue if path not in moved)
             self.remove_entries(moved_paths)
@@ -1159,6 +1178,7 @@ class MoveMakerWindow(QMainWindow):
         except OSError as error:
             self.log(f"Undo failed: {error}")
             return
+        self.scan_token += 1
         self.history.pop()
         if original.parent.resolve() == self.root_dir and original not in self.file_queue:
             self.file_queue.appendleft(original)
