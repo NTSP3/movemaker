@@ -65,9 +65,9 @@ _SIZE_UNITS: dict[str, tuple[int, str]] = {
 class VERSION:
     MAJOR: int = 0
     MINOR: int = 6
-    PATCH: int = 2
+    PATCH: int = 3
     VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
-    IDENTIFIER: str = "-alpha"
+    IDENTIFIER: str = "-beta"
     CODENAME: str = "+ABSOLUTEFrizz"
     TAG: str = f"{VERSION}{IDENTIFIER}{CODENAME}"
     DATE_OF_LAST_CHANGE: str = "28/12/2026"
@@ -81,6 +81,17 @@ class config:
     locations: dict[str, str] = {}
     unit: str = "mb"
     source_dir: Path
+
+
+# ---[ Signals ]--- #
+def _emit(signal, *args) -> None:
+    # Workers can outlive the window during app shutdown; once the C++
+    # QObject behind a signal is deleted, .emit() raises RuntimeError.
+    # Drop those silently rather than printing tracebacks.
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        pass
 
 
 # ---[ MIME ]--- #
@@ -235,9 +246,9 @@ class ScanJob(QRunnable):
         try:
             root = scan_directory(self.root)
             current = root if self.current == self.root else scan_directory(self.current)
-            self.signals.scanned.emit(self.token, root, current, "")
+            _emit(self.signals.scanned, self.token, root, current, "")
         except OSError as error:
-            self.signals.scanned.emit(self.token, [], [], str(error))
+            _emit(self.signals.scanned, self.token, [], [], str(error))
 
 
 class DirectoryStampJob(QRunnable):
@@ -247,7 +258,7 @@ class DirectoryStampJob(QRunnable):
 
     def run(self) -> None:
         stamps = {directory: directory_stamp(directory) for directory in self.directories}
-        self.signals.directory_stamps.emit(stamps)
+        _emit(self.signals.directory_stamps, stamps)
 
 
 class ThumbnailJob(QRunnable):
@@ -269,7 +280,7 @@ class ThumbnailJob(QRunnable):
                 image = reader.read()
         except Exception:
             image = QImage()
-        self.signals.thumbnail.emit(self.generation, self.key, image)
+        _emit(self.signals.thumbnail, self.generation, self.key, image)
 
     def video_thumbnail(self) -> QImage:
         if not VIDEO_THUMBNAILER:
@@ -307,7 +318,7 @@ class ViewerJob(QRunnable):
             image = reader.read()
         except Exception:
             image = QImage()
-        self.signals.viewer_image.emit(self.key, image)
+        _emit(self.signals.viewer_image, self.key, image)
 
 
 # ---[ Thumbnail Canvas ]--- #
@@ -1322,7 +1333,7 @@ class MoveMakerWindow(QMainWindow):
         index += direction
         while 0 <= index < len(files):
             candidate = files[index]
-            if mime_of(candidate).startswith("image/"):
+            if candidate.is_file() and mime_of(candidate).startswith("image/"):
                 self.view_image(candidate)
                 return
             index += direction
@@ -1405,6 +1416,10 @@ class MoveMakerWindow(QMainWindow):
         self.watch_timer.stop()
         self.poll_timer.stop()
         self.pool.clear()
+        # Give short workers a moment to finish so they don't emit on a
+        # destroyed signal source during app teardown. Anything still
+        # running after this returns hits the guarded _emit() helper.
+        self.pool.waitForDone(500)
         try:
             self.viewer_window.close()
         except Exception:
