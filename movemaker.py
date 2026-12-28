@@ -25,12 +25,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QImage, QImageReader, QPixmap, QPalette, QColor, QPainter,
-    QFontDatabase, QFontMetrics
+    QFontDatabase, QFontMetrics, QTextCursor
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QPlainTextEdit, QSplitter, QScrollArea,
-    QStyle, QFrame, QStackedWidget
+    QStyle, QFrame
 )
 
 try:
@@ -65,7 +65,7 @@ _SIZE_UNITS: dict[str, tuple[int, str]] = {
 class VERSION:
     MAJOR: int = 0
     MINOR: int = 6
-    PATCH: int = 0
+    PATCH: int = 1
     VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
     IDENTIFIER: str = "-alpha"
     CODENAME: str = "+Frizz"
@@ -701,8 +701,6 @@ class MoveMakerWindow(QMainWindow):
         self.viewer_pending: set[tuple] = set()
         self.viewer_key: tuple | None = None
         self.viewer_active = self.ready = False
-        self.restore_maximized = True
-        self.restore_geometry = self.geometry()
         self.zoom_size = INITIAL_ZOOM
         self.selected: set[Path] = set()
         self.anchor_index = -1
@@ -825,17 +823,32 @@ class MoveMakerWindow(QMainWindow):
         splitter.setSizes([650, 140])
         layout.addWidget(splitter, 1)
 
+        self.setCentralWidget(self.pages)
+
+        # Separate frameless top-level window for the image viewer.
+        # Plain show() at screen geometry - no showFullScreen(), so no WM
+        # state change and no compositor fullscreen animation.
+        self.viewer_window = QWidget(
+            None,
+            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+        )
+        self.viewer_window.setStyleSheet("background: black;")
+        viewer_layout = QVBoxLayout(self.viewer_window)
+        viewer_layout.setContentsMargins(0, 0, 0, 0)
         self.viewer = ImageViewer()
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self.pages)
-        self.stack.addWidget(self.viewer)
-        self.setCentralWidget(self.stack)
+        viewer_layout.addWidget(self.viewer)
+        self.viewer_window.hide()
+
         self.setWindowTitle(f"MoveMaker {VERSION.TAG}")
         self.resize(1200, 800)
         self._apply_zoom()
 
     def log(self, message: str) -> None:
         self.console.appendPlainText(message)
+        cursor = self.console.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.console.setTextCursor(cursor)
+        self.console.ensureCursorVisible()
 
     # ---[ Keyboard ]--- #
     def eventFilter(self, watched, event) -> bool:
@@ -1149,7 +1162,10 @@ class MoveMakerWindow(QMainWindow):
         self.history.pop()
         if original.parent.resolve() == self.root_dir and original not in self.file_queue:
             self.file_queue.appendleft(original)
-        self.selected.add(original)
+        # Undo must replace the selection with just the restored file.
+        # Using .add() leaves prior restored files selected, and the next
+        # move would take all of them.
+        self.selected = {original}
         self.add_entry(original)
         self.canvas.update()
         self.update_count()
@@ -1252,13 +1268,13 @@ class MoveMakerWindow(QMainWindow):
             return
         first = not self.viewer_active
         if first:
-            self.restore_maximized = self.isMaximized()
-            self.restore_geometry = self.geometry()
+            screen = QApplication.primaryScreen()
+            if screen:
+                self.viewer_window.setGeometry(screen.geometry())
+            self.viewer_window.show()
+            self.viewer_window.raise_()
+            self.viewer_window.activateWindow()
             self.viewer_active = True
-            self.stack.setCurrentWidget(self.viewer)
-            self.showFullScreen()
-            self.raise_()
-            self.activateWindow()
         self.viewer_key = key
         image = self.viewer_cache.get(key)
         if image is None:
@@ -1269,7 +1285,10 @@ class MoveMakerWindow(QMainWindow):
             self.viewer.show_message("Loading image...")
         self.queue_viewer_load(path, key)
         if first:
-            QTimer.singleShot(0, lambda: (self.viewer.setFocus(Qt.FocusReason.ActiveWindowFocusReason), self.activateWindow()))
+            QTimer.singleShot(0, lambda: (
+                self.viewer_window.activateWindow(),
+                self.viewer.setFocus(Qt.FocusReason.ActiveWindowFocusReason),
+            ))
 
     def viewer_neighbors(self, direction: int) -> None:
         files = [entry[0] for entry in self.entries if not entry[1]]
@@ -1307,22 +1326,11 @@ class MoveMakerWindow(QMainWindow):
         self.viewer_active = False
         self.viewer_key = None
         self.viewer.clear()
-        self.stack.setCurrentWidget(self.pages)
-        self.pages.setVisible(True)
-        QTimer.singleShot(0, self.restore_window_state)
-        self.schedule_thumbnails()
-
-    def restore_window_state(self) -> None:
-        # Clear fullscreen first; then explicitly restore the previous geometry/state.
-        self.setWindowState(Qt.WindowState.WindowNoState)
-        self.showNormal()
-        self.setGeometry(self.restore_geometry)
-        if self.restore_maximized:
-            self.setWindowState(Qt.WindowState.WindowMaximized)
-            self.showMaximized()
+        self.viewer_window.hide()
         self.raise_()
         self.activateWindow()
         self.canvas.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self.schedule_thumbnails()
 
     def play_video(self, path: Path) -> None:
         if not VLC:
@@ -1377,6 +1385,10 @@ class MoveMakerWindow(QMainWindow):
         self.watch_timer.stop()
         self.poll_timer.stop()
         self.pool.clear()
+        try:
+            self.viewer_window.close()
+        except Exception:
+            pass
         event.accept()
 
 
