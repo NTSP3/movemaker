@@ -672,10 +672,7 @@ class TileCanvas(QWidget):
             self.owner.change_zoom(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
         else:
-            super().wheelEvent(event)
-
-
-# ---[ Fullscreen Viewer ]--- #
+            super().wheelEve# ---[ Fullscreen Viewer ]--- #
 class ImageViewer(QWidget):
     def __init__(self):
         super().__init__()
@@ -994,11 +991,12 @@ class LogPanel(QFrame):
         header_layout.addWidget(self.title_label)
         header_layout.addStretch()
 
+        self.dock_buttons = {}
         for pos, sym, tip in [
-            ("top", "^", "Dock to top"),
-            ("bottom", "v", "Dock to bottom"),
-            ("left", "<", "Dock to left"),
-            ("right", ">", "Dock to right"),
+            ("top", "↑", "Dock to top"),
+            ("bottom", "↓", "Dock to bottom"),
+            ("left", "←", "Dock to left"),
+            ("right", "→", "Dock to right"),
         ]:
             btn = QPushButton(sym)
             btn.setFixedSize(20, 20)
@@ -1006,13 +1004,15 @@ class LogPanel(QFrame):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.clicked.connect(lambda checked=False, p=pos: self.dock_requested.emit(p))
             header_layout.addWidget(btn)
+            self.dock_buttons[pos] = btn
 
-        self.float_btn = QPushButton("F")
+        self.float_btn = QPushButton("↖")
         self.float_btn.setFixedSize(20, 20)
-        self.float_btn.setToolTip("Toggle floating")
+        self.float_btn.setToolTip("Move to floating window")
         self.float_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.float_btn.clicked.connect(lambda: self.float_toggled.emit())
         header_layout.addWidget(self.float_btn)
+        self._dock_position = "bottom"
 
         layout.addWidget(self.header)
         layout.addWidget(self.text_edit, 1)
@@ -1027,6 +1027,7 @@ class LogPanel(QFrame):
         for handle in self.resize_handles.values():
             handle.hide()
         self.header.installEventFilter(self)
+        self._update_header_buttons()
 
     def is_floating(self) -> bool:
         return self._floating
@@ -1043,6 +1044,16 @@ class LogPanel(QFrame):
             handle.setVisible(floating)
         if floating:
             self._position_handles()
+        self._update_header_buttons()
+
+    def set_dock_position(self, position: str) -> None:
+        self._dock_position = position
+        self._update_header_buttons()
+
+    def _update_header_buttons(self) -> None:
+        for position, button in self.dock_buttons.items():
+            button.setVisible(self._floating or position != self._dock_position)
+        self.float_btn.setVisible(not self._floating)
 
     def _position_handles(self) -> None:
         w, h, s, e = self.width(), self.height(), GRIP_SIZE, RESIZE_EDGE
@@ -1148,6 +1159,8 @@ class MoveMakerWindow(QMainWindow):
         self._dock_position: str = "bottom"
         self._dock_width: int = 500
         self._dock_height: int = 200
+        self._floating_width: int = 500
+        self._floating_height: int = 240
         self._drag_offset = QPoint()
         self._viewer_pan_keys: set[int] = set()
         self._viewer_pan_last = time.monotonic()
@@ -1359,8 +1372,8 @@ class MoveMakerWindow(QMainWindow):
                 w = self.log_panel.width()
                 h = self.log_panel.height()
                 if w > 40 and h > 40:
-                    self._dock_width = w
-                    self._dock_height = h
+                    self._floating_width = w
+                    self._floating_height = h
             elif self._dock_position in ("top", "bottom"):
                 h = self.log_panel.height()
                 if h > 40:
@@ -1373,11 +1386,17 @@ class MoveMakerWindow(QMainWindow):
             pass
 
     def _on_log_drag_start(self, global_pos: QPoint) -> None:
-        # Preserve the pointer's offset from the panel itself across reparenting.
-        panel_global = self.log_panel.mapToGlobal(QPoint(0, 0))
-        self._drag_offset = global_pos - panel_global
         if not self.log_panel.is_floating():
+            # When undocking, place the titlebar's center under the pointer.
+            self._drag_offset = QPoint(
+                self.log_panel.width() // 2,
+                max(1, self.log_panel.header.height() // 2),
+            )
             self.undock_log()
+        else:
+            # For an already-floating panel, preserve the actual grab point.
+            panel_global = self.log_panel.mapToGlobal(QPoint(0, 0))
+            self._drag_offset = global_pos - panel_global
         self.log_panel.raise_()
 
     def _on_log_drag_move(self, global_pos: QPoint) -> None:
@@ -1439,20 +1458,15 @@ class MoveMakerWindow(QMainWindow):
             self.container_splitter.setSizes([scroll_size, log_size])
         self.log_panel.show()
         self._dock_position = position
+        self.log_panel.set_dock_position(position)
         self.container_splitter.updateGeometry()
         QTimer.singleShot(0, self.reflow)
 
     def undock_log(self) -> None:
         if self.log_panel.is_floating():
             return
-        if self._dock_position in ("top", "bottom"):
-            w = self._dock_width
-            h = self.log_panel.height()
-        else:
-            w = self.log_panel.width()
-            h = self._dock_height
-        w = max(240, w)
-        h = max(120, h)
+        w = max(240, self._floating_width)
+        h = max(120, self._floating_height)
         global_topleft = self.log_panel.mapToGlobal(QPoint(0, 0))
         local = self.pages.mapFromGlobal(global_topleft)
         pw, ph = self.pages.width(), self.pages.height()
@@ -1498,9 +1512,6 @@ class MoveMakerWindow(QMainWindow):
             fg_hex = _DEFAULT_FG
 
         doc = self.console.document()
-        user_cursor = self.console.textCursor()
-        follow_tail = (not user_cursor.hasSelection()) and user_cursor.atEnd()
-
         end_cursor = QTextCursor(doc)
         end_cursor.movePosition(QTextCursor.MoveOperation.End)
         if not doc.isEmpty():
@@ -1514,9 +1525,15 @@ class MoveMakerWindow(QMainWindow):
             fmt.setBackground(QColor(bg_hex))
         end_cursor.insertText(message if message else " ", fmt)
 
-        if follow_tail:
-            self.console.setTextCursor(end_cursor)
-            self.console.ensureCursorVisible()
+        end_cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.console.setTextCursor(end_cursor)
+        self.console.ensureCursorVisible()
+        QTimer.singleShot(
+            0,
+            lambda: self.console.verticalScrollBar().setValue(
+                self.console.verticalScrollBar().maximum()
+            ),
+        )
 
         self.log_sink.write(message)
 
