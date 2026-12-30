@@ -1,4 +1,3 @@
 include README.md
-include LICENSE
-include config.toml
+include LICENSE.txt
 recursive-include docs *.md

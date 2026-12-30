@@ -5,13 +5,16 @@
 #
 
 # ---[ Libraries ]--- #
+import argparse
 import errno
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections import OrderedDict, deque
 from datetime import datetime
@@ -20,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
-    Qt, QSize, QRect, QPoint, QPointF, QObject, Signal, QRunnable, QThreadPool,
+    Qt, QSize, QRect, QRectF, QPoint, QPointF, QObject, Signal, QRunnable, QThreadPool,
     QCollator, QTimer, QEvent, QFileSystemWatcher, QMimeDatabase
 )
 from PySide6.QtGui import (
@@ -39,7 +42,7 @@ except ImportError:
     _PILImage = None
 
 # ---[ Variables ]--- #
-CONFIG_FILE: Path | None = None  # resolved in main()
+CONFIG_FILE: Path | None = None
 THUMB_SIZE: int = 384
 CACHE_LIMIT: int = 72
 VIEW_CACHE_LIMIT: int = 1
@@ -47,8 +50,8 @@ INITIAL_ZOOM: int = 160
 MIN_ZOOM: int = 80
 MAX_ZOOM: int = 512
 MIN_GAP: int = 18
-VIEWER_MAX_PIXELS: int = 16_000_000
 GRIP_SIZE: int = 14
+RESIZE_EDGE: int = 6
 DRAG_THRESHOLD: int = 8
 DOCK_EDGE: int = 60
 VIDEO_THUMBNAILER: str | None = shutil.which("ffmpegthumbnailer")
@@ -90,17 +93,65 @@ _COLOR_HEX: dict[str, str] = {
 _DEFAULT_FG: str = _COLOR_HEX["white"]
 
 
+# ---[ Version from pyproject.toml ]--- #
+def _load_version_info() -> dict[str, str]:
+    """Single source of truth for version metadata.
+
+    Priority:
+      1. pyproject.toml found by walking up from this file (source / editable install)
+      2. importlib.metadata (regular wheel install - version only)
+      3. safe defaults
+    """
+    info = {
+        "version": "0.0.0",
+        "identifier": "-beta",
+        "codename": "",
+        "date": "?",
+        "time": "?",
+    }
+    try:
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            candidate = parent / "pyproject.toml"
+            if not candidate.is_file():
+                continue
+            with candidate.open("rb") as file:
+                data = tomllib.load(file)
+            project = data.get("project", {}) or {}
+            # Validate - only trust this file if it's ours.
+            if project.get("name") != "movemaker":
+                continue
+            tool = data.get("tool", {}).get("movemaker", {}) or {}
+            info["version"] = str(project.get("version", info["version"]))
+            info["identifier"] = str(tool.get("identifier", info["identifier"]))
+            info["codename"] = str(tool.get("codename", info["codename"]))
+            info["date"] = str(tool.get("date_of_last_change", info["date"]))
+            info["time"] = str(tool.get("time_of_last_change", info["time"]))
+            return info
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        pass
+    try:
+        from importlib.metadata import version as _v, PackageNotFoundError
+        try:
+            info["version"] = _v("movemaker")
+        except PackageNotFoundError:
+            pass
+    except ImportError:
+        pass
+    return info
+
+
+_V = _load_version_info()
+
+
 # ---[ Classes ]--- #
 class VERSION:
-    MAJOR: int = 0
-    MINOR: int = 8
-    PATCH: int = 0
-    VERSION: str = f"{MAJOR}.{MINOR}.{PATCH}"
-    IDENTIFIER: str = "-beta"
-    CODENAME: str = "+FrizzBomb"
+    VERSION: str = _V["version"]
+    IDENTIFIER: str = _V["identifier"]
+    CODENAME: str = _V["codename"]
     TAG: str = f"{VERSION}{IDENTIFIER}{CODENAME}"
-    DATE_OF_LAST_CHANGE: str = "29/12/2026"
-    TIME_OF_LAST_CHANGE: str = "7:45am"
+    DATE_OF_LAST_CHANGE: str = _V["date"]
+    TIME_OF_LAST_CHANGE: str = _V["time"]
 
 
 class config:
@@ -243,14 +294,6 @@ def numbered_path(directory: Path, name: str) -> Path:
         n += 1
 
 
-def directory_stamp(directory: Path) -> tuple | None:
-    try:
-        dir_stat = os.stat(directory)
-        return (dir_stat.st_mtime_ns, dir_stat.st_size)
-    except OSError:
-        return None
-
-
 def scan_directory(directory: Path) -> list[tuple]:
     collator = QCollator()
     collator.setNumericMode(True)
@@ -345,7 +388,6 @@ class WorkerSignals(QObject):
     scanned = Signal(int, object, object, str)
     thumbnail = Signal(int, object, QImage)
     viewer_image = Signal(object, QImage)
-    directory_stamps = Signal(object)
 
 
 class ScanJob(QRunnable):
@@ -360,16 +402,6 @@ class ScanJob(QRunnable):
             _emit(self.signals.scanned, self.token, root, current, "")
         except OSError as error:
             _emit(self.signals.scanned, self.token, [], [], str(error))
-
-
-class DirectoryStampJob(QRunnable):
-    def __init__(self, directories: set[Path], signals: WorkerSignals):
-        super().__init__()
-        self.directories, self.signals = directories, signals
-
-    def run(self) -> None:
-        stamps = {directory: directory_stamp(directory) for directory in self.directories}
-        _emit(self.signals.directory_stamps, stamps)
 
 
 class ThumbnailJob(QRunnable):
@@ -414,18 +446,14 @@ class ThumbnailJob(QRunnable):
 
 
 class ViewerJob(QRunnable):
-    def __init__(self, path: Path, key: tuple, target: QSize, signals: WorkerSignals):
+    def __init__(self, path: Path, key: tuple, signals: WorkerSignals):
         super().__init__()
-        self.path, self.key, self.target, self.signals = path, key, target, signals
+        self.path, self.key, self.signals = path, key, signals
 
     def run(self) -> None:
         try:
             reader = QImageReader(str(self.path))
             reader.setAutoTransform(True)
-            size = reader.size()
-            if size.isValid() and (size.width() > self.target.width() or size.height() > self.target.height()):
-                size.scale(self.target, Qt.AspectRatioMode.KeepAspectRatio)
-                reader.setScaledSize(size)
             image = reader.read()
         except Exception:
             image = QImage()
@@ -434,8 +462,6 @@ class ViewerJob(QRunnable):
 
 # ---[ Log Sink ]--- #
 class LogToDisk:
-    """Append-only writer. Silently disables itself on any I/O error."""
-
     def __init__(self):
         self._handle = None
         self._path: Path | None = None
@@ -443,12 +469,10 @@ class LogToDisk:
 
     @staticmethod
     def resolve_path(raw: str) -> Path:
-        """Turn a config value into an absolute path. Relative -> CWD."""
         raw = raw.strip()
         p = Path(raw).expanduser()
         if not p.is_absolute():
             p = Path.cwd() / p
-        # Trailing separator or existing directory -> auto-generate name.
         if raw.endswith("/") or raw.endswith("\\") or p.is_dir():
             stamp = datetime.now().strftime("%d%m%Y-%H%M")
             p = p / f"movemaker_{stamp}.log"
@@ -653,8 +677,6 @@ class TileCanvas(QWidget):
 
 # ---[ Fullscreen Viewer ]--- #
 class ImageViewer(QWidget):
-    MAX_SCALE: float = 8.0
-
     def __init__(self):
         super().__init__()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -664,31 +686,25 @@ class ImageViewer(QWidget):
         self._zoom: float = 1.0
         self._pan_x: float = 0.0
         self._pan_y: float = 0.0
-        self._scaled: QPixmap | None = None
-        self._sig: tuple | None = None
         self._drag: QPointF | None = None
 
-    def show_message(self, text: str) -> None:
-        self._pixmap = None
-        self._scaled = None
-        self._sig = None
+    def show_message(self, text: str, preserve_image: bool = True) -> None:
+        # Keep the previous image visible while another image is being decoded.
+        if not preserve_image:
+            self._pixmap = None
+            self._reset_view()
         self._message = text
-        self._reset_view()
         self.update()
 
     def set_pixmap(self, pixmap: QPixmap) -> None:
         self._pixmap = pixmap
         self._message = ""
-        self._scaled = None
-        self._sig = None
         self._reset_view()
         self.update()
 
     def clear(self) -> None:
         self._pixmap = None
         self._message = ""
-        self._scaled = None
-        self._sig = None
         self._reset_view()
         self.update()
 
@@ -707,8 +723,6 @@ class ImageViewer(QWidget):
         if self._pixmap is None:
             return
         self._reset_view()
-        self._scaled = None
-        self._sig = None
         self.update()
 
     def pan_by(self, dx: float, dy: float) -> None:
@@ -749,14 +763,13 @@ class ImageViewer(QWidget):
     def _zoom_to(self, z: float, anchor: QPointF | None) -> None:
         if self._pixmap is None:
             return
-        if z < 1.0:
-            z = 1.0
-        if z == self._zoom:
+        z = max(1.0, float(z))
+        if not math.isfinite(z) or z == self._zoom:
             return
         fit = self._fit()
         pw, ph = self._pixmap.width(), self._pixmap.height()
-        scale = fit * z
-        if z > self._zoom and (scale > self.MAX_SCALE or pw * ph * scale * scale > VIEWER_MAX_PIXELS):
+        # Guard only against floating-point overflow, not against a zoom level.
+        if not math.isfinite(max(pw, ph) * fit * z):
             return
         w, h = self.width(), self.height()
         old_scale = fit * self._zoom
@@ -773,53 +786,47 @@ class ImageViewer(QWidget):
         self._pan_x = (ax - ux * fit * z) - (w - n_w) / 2.0
         self._pan_y = (ay - uy * fit * z) - (h - n_h) / 2.0
         self._zoom = z
-        self._scaled = None
-        self._sig = None
         self._clamp()
         self.update()
-
-    def _ensure_scaled(self) -> QPixmap | None:
-        pm = self._pixmap
-        if pm is None or pm.isNull():
-            return None
-        w, h = self.width(), self.height()
-        if w <= 0 or h <= 0:
-            return None
-        sig = (pm.cacheKey(), w, h, self._zoom)
-        if self._scaled is not None and self._sig == sig:
-            return self._scaled
-        fit = self._fit()
-        tw = max(1, int(round(pm.width() * fit * self._zoom)))
-        th = max(1, int(round(pm.height() * fit * self._zoom)))
-        if tw == pm.width() and th == pm.height():
-            scaled = pm
-        else:
-            scaled = pm.scaled(
-                tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-        self._scaled = scaled
-        self._sig = sig
-        return scaled
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.fillRect(event.rect(), Qt.GlobalColor.black)
-        scaled = self._ensure_scaled()
-        if scaled is None:
-            if self._message:
+        pm = self._pixmap
+        if pm is not None and not pm.isNull():
+            fit = self._fit()
+            scale = fit * self._zoom
+            width = pm.width() * scale
+            height = pm.height() * scale
+            x = (self.width() - width) / 2.0 + self._pan_x
+            y = (self.height() - height) / 2.0 + self._pan_y
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(
+                QRectF(x, y, width, height), pm,
+                QRectF(0.0, 0.0, float(pm.width()), float(pm.height()))
+            )
+
+        if self._message:
+            if pm is None or pm.isNull():
                 painter.setPen(QColor(170, 170, 170))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._message)
-            return
-        w, h = self.width(), self.height()
-        x = (w - scaled.width()) / 2.0 + self._pan_x
-        y = (h - scaled.height()) / 2.0 + self._pan_y
-        painter.drawPixmap(int(round(x)), int(round(y)), scaled)
+            else:
+                metrics = QFontMetrics(self.font())
+                box_w = metrics.horizontalAdvance(self._message) + 32
+                box_h = metrics.height() + 20
+                box = QRectF(
+                    (self.width() - box_w) / 2.0,
+                    (self.height() - box_h) / 2.0,
+                    box_w, box_h
+                )
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(28, 28, 28, 220))
+                painter.drawRoundedRect(box, 7.0, 7.0)
+                painter.setPen(QColor(230, 230, 230))
+                painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self._message)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._scaled = None
-        self._sig = None
         self._clamp()
 
     def wheelEvent(self, event) -> None:
@@ -859,63 +866,106 @@ class ImageViewer(QWidget):
 
 
 # ---[ Log Panel ]--- #
-class CornerGrip(QWidget):
-    def __init__(self, target: QWidget, parent=None):
+class ResizeHandle(QWidget):
+    """Mouse handle for resizing a floating log panel from an edge or corner."""
+    def __init__(self, target: QWidget, edge: str, parent=None):
         super().__init__(parent)
         self.target = target
-        self.setFixedSize(GRIP_SIZE, GRIP_SIZE)
-        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        self._origin = None
-        self._size = None
+        self.edge = edge
+        cursors = {
+            "left": Qt.CursorShape.SizeHorCursor,
+            "right": Qt.CursorShape.SizeHorCursor,
+            "top": Qt.CursorShape.SizeVerCursor,
+            "bottom": Qt.CursorShape.SizeVerCursor,
+            "top_left": Qt.CursorShape.SizeFDiagCursor,
+            "bottom_right": Qt.CursorShape.SizeFDiagCursor,
+            "top_right": Qt.CursorShape.SizeBDiagCursor,
+            "bottom_left": Qt.CursorShape.SizeBDiagCursor,
+        }
+        self.setCursor(cursors[edge])
+        self.setMouseTracking(True)
+        self._origin = QPoint()
+        self._geometry = QRect()
         self._active = False
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._origin = event.globalPosition()
-            self._size = self.target.size()
+            self._origin = event.globalPosition().toPoint()
+            self._geometry = self.target.geometry()
             self._active = True
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        if self._active and self._origin is not None and self._size is not None:
-            delta = event.globalPosition() - self._origin
-            new_size = self._size + QSize(int(delta.x()), int(delta.y()))
-            new_size = new_size.expandedTo(QSize(240, 120))
-            self.target.resize(new_size)
-            event.accept()
+        if not self._active:
+            super().mouseMoveEvent(event)
             return
-        super().mouseMoveEvent(event)
+
+        delta = event.globalPosition().toPoint() - self._origin
+        g = self._geometry
+        left, top = g.x(), g.y()
+        right, bottom = g.x() + g.width(), g.y() + g.height()
+        if "left" in self.edge:
+            left += delta.x()
+        if "right" in self.edge:
+            right += delta.x()
+        if "top" in self.edge:
+            top += delta.y()
+        if "bottom" in self.edge:
+            bottom += delta.y()
+
+        parent = self.target.parentWidget()
+        bound_w = parent.width() if parent is not None else max(right, 240)
+        bound_h = parent.height() if parent is not None else max(bottom, 120)
+        min_w, min_h = min(240, bound_w), min(120, bound_h)
+
+        if right - left < min_w:
+            if "left" in self.edge:
+                left = right - min_w
+            else:
+                right = left + min_w
+        if bottom - top < min_h:
+            if "top" in self.edge:
+                top = bottom - min_h
+            else:
+                bottom = top + min_h
+
+        left = max(0, min(left, bound_w - min_w))
+        top = max(0, min(top, bound_h - min_h))
+        right = max(left + min_w, min(right, bound_w))
+        bottom = max(top + min_h, min(bottom, bound_h))
+        self.target.setGeometry(left, top, right - left, bottom - top)
+        event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
         self._active = False
-        self._origin = None
-        self._size = None
         event.accept()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setPen(QColor(180, 180, 180))
-        w, h = self.width(), self.height()
-        for i in range(3):
-            offset = i * 3
-            painter.drawLine(w - 3 - offset, h - 1, w - 1, h - 3 - offset)
-        painter.end()
 
 
 class LogPanel(QFrame):
-    """Dockable/floatable log panel. Emits drag and dock signals."""
+    """Event-driven dockable/floatable log panel.
+
+    Drag is handled purely with events - no timers, no grabMouse().
+    When the header receives a left press, an application-level event
+    filter is installed for the duration of the drag. It intercepts
+    MouseMove and MouseButtonRelease regardless of which widget is
+    under the cursor. The filter is removed the moment the button
+    releases. Zero CPU when not dragging.
+    """
     dock_requested = Signal(str)
+    float_toggled = Signal()
     drag_started = Signal(QPoint)
     drag_moved = Signal(QPoint)
     drag_ended = Signal(QPoint)
+    size_changed = Signal()
 
     def __init__(self, text_edit: QPlainTextEdit, parent=None):
         super().__init__(parent)
         self.text_edit = text_edit
         self._floating = False
-        self._drag_state: str | None = None
+        self._drag_tracking = False
+        self._drag_mode: str | None = None
         self._press_global = QPoint()
         self._build()
 
@@ -961,75 +1011,109 @@ class LogPanel(QFrame):
         self.float_btn.setFixedSize(20, 20)
         self.float_btn.setToolTip("Toggle floating")
         self.float_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.float_btn.clicked.connect(self._toggle_float_click)
+        self.float_btn.clicked.connect(lambda: self.float_toggled.emit())
         header_layout.addWidget(self.float_btn)
 
         layout.addWidget(self.header)
         layout.addWidget(self.text_edit, 1)
 
-        self.grip = CornerGrip(self, self)
-        self.grip.setVisible(False)
+        self.resize_handles = {
+            edge: ResizeHandle(self, edge, self)
+            for edge in (
+                "top", "bottom", "left", "right",
+                "top_left", "top_right", "bottom_left", "bottom_right"
+            )
+        }
+        for handle in self.resize_handles.values():
+            handle.hide()
         self.header.installEventFilter(self)
-
-    def _toggle_float_click(self) -> None:
-        # Reuse the drag-ended pathway with a special "toggle" request.
-        if self._floating:
-            self.dock_requested.emit("__redock__")
-        else:
-            self.drag_started.emit(self.mapToGlobal(QPoint(0, 0)))
-            self.drag_ended.emit(self.mapToGlobal(QPoint(0, 0)))
 
     def is_floating(self) -> bool:
         return self._floating
 
     def set_floating(self, floating: bool) -> None:
         self._floating = floating
-        self.grip.setVisible(floating)
         if floating:
             self.setFrameShape(QFrame.Shape.NoFrame)
-            self.setStyleSheet(
-                "#LogPanel { background: #222; border: 2px solid #888; }"
-            )
-            self._position_grip()
+            self.setStyleSheet("#LogPanel { background: #222; border: 2px solid #888; }")
         else:
             self.setFrameShape(QFrame.Shape.StyledPanel)
             self.setStyleSheet("")
+        for handle in self.resize_handles.values():
+            handle.setVisible(floating)
+        if floating:
+            self._position_handles()
 
-    def _position_grip(self) -> None:
-        self.grip.move(self.width() - self.grip.width(),
-                       self.height() - self.grip.height())
-        self.grip.raise_()
+    def _position_handles(self) -> None:
+        w, h, s, e = self.width(), self.height(), GRIP_SIZE, RESIZE_EDGE
+        geometries = {
+            "top": QRect(s, 0, max(0, w - 2 * s), e),
+            "bottom": QRect(s, max(0, h - e), max(0, w - 2 * s), e),
+            "left": QRect(0, s, e, max(0, h - 2 * s)),
+            "right": QRect(max(0, w - e), s, e, max(0, h - 2 * s)),
+            "top_left": QRect(0, 0, s, s),
+            "top_right": QRect(max(0, w - s), 0, s, s),
+            "bottom_left": QRect(0, max(0, h - s), s, s),
+            "bottom_right": QRect(max(0, w - s), max(0, h - s), s, s),
+        }
+        for edge, geometry in geometries.items():
+            self.resize_handles[edge].setGeometry(geometry)
+        # Corners go on top of the edge handles so all eight zones remain usable.
+        for edge in ("top", "bottom", "left", "right"):
+            self.resize_handles[edge].raise_()
+        for edge in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            self.resize_handles[edge].raise_()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._floating:
-            self._position_grip()
+            self._position_handles()
+        self.size_changed.emit()
+
+    def _start_tracking(self) -> None:
+        self._drag_tracking = True
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def _stop_tracking(self) -> None:
+        self._drag_tracking = False
+        self._drag_mode = None
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is not self.header:
+        etype = event.type()
+
+        if not self._drag_tracking:
+            # Only handle header left-press to begin tracking
+            if obj is self.header and etype == QEvent.Type.MouseButtonPress \
+                    and event.button() == Qt.MouseButton.LeftButton:
+                self._press_global = event.globalPosition().toPoint()
+                self._drag_mode = "pressed"
+                self._start_tracking()
+                return True
             return super().eventFilter(obj, event)
-        t = event.type()
-        if t == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-            self._press_global = event.globalPosition().toPoint()
-            self._drag_state = "pressed"
-            self.header.grabMouse()
-            return True
-        if t == QEvent.Type.MouseMove:
+
+        # Active tracking: consume moves/release regardless of widget
+        if etype == QEvent.Type.MouseMove:
             cur = event.globalPosition().toPoint()
-            if self._drag_state == "pressed":
+            if self._drag_mode == "pressed":
                 if (cur - self._press_global).manhattanLength() > DRAG_THRESHOLD:
-                    self._drag_state = "dragging"
+                    self._drag_mode = "dragging"
                     self.drag_started.emit(self._press_global)
-                return True
-            if self._drag_state == "dragging":
+            if self._drag_mode == "dragging":
                 self.drag_moved.emit(cur)
-                return True
-        if t == QEvent.Type.MouseButtonRelease and self._drag_state is not None:
-            self.header.releaseMouse()
-            if self._drag_state == "dragging":
-                self.drag_ended.emit(event.globalPosition().toPoint())
-            self._drag_state = None
             return True
+
+        if etype == QEvent.Type.MouseButtonRelease \
+                and event.button() == Qt.MouseButton.LeftButton:
+            if self._drag_mode == "dragging":
+                self.drag_ended.emit(event.globalPosition().toPoint())
+            self._stop_tracking()
+            return True
+
         return super().eventFilter(obj, event)
 
 
@@ -1060,8 +1144,16 @@ class MoveMakerWindow(QMainWindow):
         self.zoom_size = INITIAL_ZOOM
         self.selected: set[Path] = set()
         self.anchor_index = -1
+
         self._dock_position: str = "bottom"
+        self._dock_width: int = 500
+        self._dock_height: int = 200
         self._drag_offset = QPoint()
+        self._viewer_pan_keys: set[int] = set()
+        self._viewer_pan_last = time.monotonic()
+        self._viewer_pan_timer = QTimer(self)
+        self._viewer_pan_timer.setInterval(16)
+        self._viewer_pan_timer.timeout.connect(self._pan_viewer_held_keys)
 
         self.log_sink = LogToDisk()
         self._log_file_status: tuple[bool, str] = (True, "")
@@ -1078,14 +1170,11 @@ class MoveMakerWindow(QMainWindow):
         self.signals.scanned.connect(self.scan_finished)
         self.signals.thumbnail.connect(self.thumbnail_finished)
         self.signals.viewer_image.connect(self.viewer_finished)
-        self.signals.directory_stamps.connect(self.directory_stamps_finished)
-        self.stamp_pending = False
         self.thumb_timer = QTimer(self)
         self.thumb_timer.setSingleShot(True)
         self.thumb_timer.setInterval(30)
         self.thumb_timer.timeout.connect(self.load_visible_thumbnails)
         self._build_ui()
-        self._viewer_target = self._viewer_target_size()
         QApplication.instance().installEventFilter(self)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self.directory_changed)
@@ -1093,11 +1182,6 @@ class MoveMakerWindow(QMainWindow):
         self.watch_timer.setSingleShot(True)
         self.watch_timer.setInterval(180)
         self.watch_timer.timeout.connect(self.start_scan)
-        self.poll_timer = QTimer(self)
-        self.poll_timer.setInterval(5000)
-        self.poll_timer.timeout.connect(self.check_directories)
-        self.poll_timer.start()
-        self.directory_stamps: dict[Path, tuple | None] = {}
 
         self.log("MoveMaker")
         self.log(f"Version {VERSION.TAG}")
@@ -1208,20 +1292,23 @@ class MoveMakerWindow(QMainWindow):
         self.console.setMinimumHeight(85)
         self.console.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.console.setTabChangesFocus(True)
-        self.console.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        fixed_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        fixed_font.setStyleHint(QFont.StyleHint.Monospace)
+        self.console.setFont(fixed_font)
         palette = self.console.palette()
         palette.setColor(QPalette.ColorRole.Base, QColor(20, 20, 20))
         palette.setColor(QPalette.ColorRole.Text, QColor(220, 220, 220))
         self.console.setPalette(palette)
-        # Block-ish cursor: width matches one character cell.
-        metrics = QFontMetrics(self.console.font())
-        self.console.setCursorWidth(max(6, metrics.horizontalAdvance("M")))
+        metrics = QFontMetrics(fixed_font)
+        self.console.setCursorWidth(max(8, metrics.horizontalAdvance("M")))
 
         self.log_panel = LogPanel(self.console, self)
         self.log_panel.dock_requested.connect(self._on_dock_requested)
+        self.log_panel.float_toggled.connect(self.toggle_float)
         self.log_panel.drag_started.connect(self._on_log_drag_start)
         self.log_panel.drag_moved.connect(self._on_log_drag_move)
         self.log_panel.drag_ended.connect(self._on_log_drag_end)
+        self.log_panel.size_changed.connect(self._on_log_resized)
 
         self.container_splitter = QSplitter(Qt.Orientation.Vertical)
         self.container_splitter.addWidget(self.scroll)
@@ -1233,7 +1320,6 @@ class MoveMakerWindow(QMainWindow):
 
         self.setCentralWidget(self.pages)
 
-        # Explicit tab order so Tab always cycles predictably.
         QWidget.setTabOrder(self.up_button, self.refresh_button)
         QWidget.setTabOrder(self.refresh_button, self.path_input)
         QWidget.setTabOrder(self.path_input, self.zoom_out)
@@ -1263,24 +1349,47 @@ class MoveMakerWindow(QMainWindow):
 
     # ---[ Log Docking ]--- #
     def _on_dock_requested(self, position: str) -> None:
-        if position == "__redock__":
-            self.dock_log(self._dock_position)
-        else:
-            self.dock_log(position)
+        self.dock_log(position)
+
+    def _on_log_resized(self) -> None:
+        try:
+            if not hasattr(self, "log_panel") or self.log_panel is None:
+                return
+            if self.log_panel.is_floating():
+                w = self.log_panel.width()
+                h = self.log_panel.height()
+                if w > 40 and h > 40:
+                    self._dock_width = w
+                    self._dock_height = h
+            elif self._dock_position in ("top", "bottom"):
+                h = self.log_panel.height()
+                if h > 40:
+                    self._dock_height = h
+            elif self._dock_position in ("left", "right"):
+                w = self.log_panel.width()
+                if w > 40:
+                    self._dock_width = w
+        except RuntimeError:
+            pass
 
     def _on_log_drag_start(self, global_pos: QPoint) -> None:
+        # Preserve the pointer's offset from the panel itself across reparenting.
+        panel_global = self.log_panel.mapToGlobal(QPoint(0, 0))
+        self._drag_offset = global_pos - panel_global
         if not self.log_panel.is_floating():
-            self.undock_log(keep_position=True)
-        self._drag_offset = global_pos - self.log_panel.mapToGlobal(QPoint(0, 0))
+            self.undock_log()
         self.log_panel.raise_()
 
     def _on_log_drag_move(self, global_pos: QPoint) -> None:
         parent = self.log_panel.parentWidget()
         if parent is None:
             return
-        new_global = global_pos - self._drag_offset
-        local = parent.mapFromGlobal(new_global)
-        self.log_panel.move(local)
+        panel_global = global_pos - self._drag_offset
+        local = parent.mapFromGlobal(panel_global)
+        pw, ph = parent.width(), parent.height()
+        x = max(0, min(local.x(), pw - self.log_panel.width()))
+        y = max(0, min(local.y(), ph - self.log_panel.height()))
+        self.log_panel.move(x, y)
 
     def _on_log_drag_end(self, global_pos: QPoint) -> None:
         parent = self.pages
@@ -1294,7 +1403,6 @@ class MoveMakerWindow(QMainWindow):
             self.dock_log("left")
         elif local.x() > pw - DOCK_EDGE:
             self.dock_log("right")
-        # else: leave floating where dropped
 
     def dock_log(self, position: str) -> None:
         if position not in ("top", "bottom", "left", "right"):
@@ -1306,49 +1414,63 @@ class MoveMakerWindow(QMainWindow):
         self.container_splitter.setOrientation(
             Qt.Orientation.Vertical if vertical else Qt.Orientation.Horizontal
         )
-        # Rebuild splitter contents from scratch to avoid stale handles.
         while self.container_splitter.count() > 0:
             w = self.container_splitter.widget(0)
             w.setParent(None)
-        if position in ("top", "left"):
+        first_is_log = position in ("top", "left")
+        if first_is_log:
             self.container_splitter.addWidget(self.log_panel)
             self.container_splitter.addWidget(self.scroll)
         else:
             self.container_splitter.addWidget(self.scroll)
             self.container_splitter.addWidget(self.log_panel)
-        first_is_log = position in ("top", "left")
         self.container_splitter.setStretchFactor(0, 1 if first_is_log else 5)
         self.container_splitter.setStretchFactor(1, 5 if first_is_log else 1)
         if vertical:
-            sizes = [140, 650] if first_is_log else [650, 140]
+            total = max(200, self.container_splitter.height())
+            log_size = max(40, min(self._dock_height, total - 100))
         else:
-            sizes = [300, 900] if first_is_log else [900, 300]
-        self.container_splitter.setSizes(sizes)
+            total = max(200, self.container_splitter.width())
+            log_size = max(80, min(self._dock_width, total - 100))
+        scroll_size = max(100, total - log_size)
+        if first_is_log:
+            self.container_splitter.setSizes([log_size, scroll_size])
+        else:
+            self.container_splitter.setSizes([scroll_size, log_size])
         self.log_panel.show()
         self._dock_position = position
+        self.container_splitter.updateGeometry()
+        QTimer.singleShot(0, self.reflow)
 
-    def undock_log(self, keep_position: bool = False) -> None:
+    def undock_log(self) -> None:
         if self.log_panel.is_floating():
             return
-        if keep_position:
-            global_topleft = self.log_panel.mapToGlobal(QPoint(0, 0))
-            current_size = self.log_panel.size()
-            self.log_panel.setParent(None)
-            self.log_panel.setParent(self.pages)
-            self.log_panel.set_floating(True)
-            self.log_panel.resize(current_size)
-            local = self.pages.mapFromGlobal(global_topleft)
-            self.log_panel.move(local)
+        if self._dock_position in ("top", "bottom"):
+            w = self._dock_width
+            h = self.log_panel.height()
         else:
-            self.log_panel.setParent(None)
-            self.log_panel.setParent(self.pages)
-            self.log_panel.set_floating(True)
-            pw, ph = self.pages.width(), self.pages.height()
-            w = min(500, max(300, pw // 2))
-            h = min(200, max(120, ph // 3))
-            self.log_panel.setGeometry(pw - w - 20, ph - h - 20, w, h)
+            w = self.log_panel.width()
+            h = self._dock_height
+        w = max(240, w)
+        h = max(120, h)
+        global_topleft = self.log_panel.mapToGlobal(QPoint(0, 0))
+        local = self.pages.mapFromGlobal(global_topleft)
+        pw, ph = self.pages.width(), self.pages.height()
+        x = max(0, min(local.x(), pw - w))
+        y = max(0, min(local.y(), ph - h))
+        self.log_panel.setParent(None)
+        self.log_panel.setParent(self.pages)
+        self.log_panel.set_floating(True)
+        self.log_panel.setGeometry(x, y, w, h)
         self.log_panel.raise_()
         self.log_panel.show()
+        QTimer.singleShot(0, self.reflow)
+
+    def toggle_float(self) -> None:
+        if self.log_panel.is_floating():
+            self.dock_log(self._dock_position)
+        else:
+            self.undock_log()
 
     def _clamp_log_panel(self) -> None:
         if not hasattr(self, "log_panel") or not self.log_panel.is_floating():
@@ -1375,16 +1497,13 @@ class MoveMakerWindow(QMainWindow):
         if fg_hex is None:
             fg_hex = _DEFAULT_FG
 
-        # Preserve user cursor when they are browsing or selecting.
-        # Only auto-follow the tail if the cursor was already at the end
-        # with no active selection.
+        doc = self.console.document()
         user_cursor = self.console.textCursor()
-        was_at_end = user_cursor.atEnd()
-        had_selection = user_cursor.hasSelection()
+        follow_tail = (not user_cursor.hasSelection()) and user_cursor.atEnd()
 
-        end_cursor = QTextCursor(self.console.document())
+        end_cursor = QTextCursor(doc)
         end_cursor.movePosition(QTextCursor.MoveOperation.End)
-        if not self.console.document().isEmpty():
+        if not doc.isEmpty():
             end_cursor.insertText("\n")
 
         fmt = QTextCharFormat()
@@ -1395,7 +1514,7 @@ class MoveMakerWindow(QMainWindow):
             fmt.setBackground(QColor(bg_hex))
         end_cursor.insertText(message if message else " ", fmt)
 
-        if was_at_end and not had_selection:
+        if follow_tail:
             self.console.setTextCursor(end_cursor)
             self.console.ensureCursorVisible()
 
@@ -1413,7 +1532,8 @@ class MoveMakerWindow(QMainWindow):
             self._path_error(f"Cannot resolve path: {text}", str(error))
             return
         if not target.is_dir():
-            self._path_error(f"Not a directory: {text}", "The path does not exist or is not a directory.")
+            self._path_error(f"Not a directory: {text}",
+                             "The path does not exist or is not a directory.")
             return
         if target != self.root_dir and self.root_dir not in target.parents:
             self._path_error(f"Cannot browse outside source: {text}",
@@ -1441,23 +1561,42 @@ class MoveMakerWindow(QMainWindow):
 
     # ---[ Keyboard ]--- #
     def eventFilter(self, watched, event) -> bool:
-        if event.type() != QEvent.Type.KeyPress:
+        etype = event.type()
+        if self.viewer_active and etype == QEvent.Type.KeyRelease:
+            key = event.key()
+            if key in self._viewer_pan_keys:
+                # Qt can synthesize auto-repeat release/press pairs while a key is held.
+                if not event.isAutoRepeat():
+                    self._viewer_pan_keys.discard(key)
+                    if not self._viewer_pan_keys:
+                        self._viewer_pan_timer.stop()
+                return True
+            return super().eventFilter(watched, event)
+
+        if etype != QEvent.Type.KeyPress:
             return super().eventFilter(watched, event)
         key, modifiers = event.key(), event.modifiers()
         ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+
         if self.viewer_active:
             text = event.text().casefold()
             handled = self._viewer_key(key, modifiers, ctrl, text)
             if handled is not None:
                 return handled
             return super().eventFilter(watched, event)
-        # Let console (log) handle its own keys for cursor/selection/page nav.
+
         if QApplication.focusWidget() is self.console:
+            if modifiers == Qt.KeyboardModifier.NoModifier:
+                text = event.text().casefold()
+                if len(text) == 1 and text in self._bound_keys:
+                    self.handle_key(text)
+                    return True
             return super().eventFilter(watched, event)
-        # Let text inputs handle their own typing.
+
         fw = QApplication.focusWidget()
         if isinstance(fw, QLineEdit):
             return super().eventFilter(watched, event)
+
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Down):
             columns = max(1, (self.canvas.width() + MIN_GAP) // (self.canvas.tile_width + MIN_GAP))
             delta = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1,
@@ -1481,6 +1620,20 @@ class MoveMakerWindow(QMainWindow):
                 return True
         return super().eventFilter(watched, event)
 
+    def _pan_viewer_held_keys(self) -> None:
+        if not self.viewer_active or not self._viewer_pan_keys:
+            return
+        now = time.monotonic()
+        elapsed = min(0.05, max(0.0, now - self._viewer_pan_last))
+        self._viewer_pan_last = now
+        dx = int(Qt.Key.Key_Left in self._viewer_pan_keys) - int(Qt.Key.Key_Right in self._viewer_pan_keys)
+        dy = int(Qt.Key.Key_Up in self._viewer_pan_keys) - int(Qt.Key.Key_Down in self._viewer_pan_keys)
+        if dx and dy:
+            dx *= 0.70710678
+            dy *= 0.70710678
+        speed = 1150.0 * elapsed
+        self.viewer.pan_by(dx * speed, dy * speed)
+
     def _viewer_key(self, key: int, modifiers, ctrl: bool, text: str) -> bool | None:
         v = self.viewer
         if key == Qt.Key.Key_Escape:
@@ -1488,15 +1641,21 @@ class MoveMakerWindow(QMainWindow):
             return True
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
             if v.is_zoomed():
-                step = max(32, v.width() // 10)
-                v.pan_by(step if key == Qt.Key.Key_Left else -step, 0)
+                if key not in self._viewer_pan_keys:
+                    self._viewer_pan_keys.add(key)
+                    self._viewer_pan_last = time.monotonic()
+                if not self._viewer_pan_timer.isActive():
+                    self._viewer_pan_timer.start()
             else:
                 self.viewer_neighbors(-1 if key == Qt.Key.Key_Left else 1)
             return True
         if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             if v.is_zoomed():
-                step = max(32, v.height() // 10)
-                v.pan_by(0, step if key == Qt.Key.Key_Up else -step)
+                if key not in self._viewer_pan_keys:
+                    self._viewer_pan_keys.add(key)
+                    self._viewer_pan_last = time.monotonic()
+                if not self._viewer_pan_timer.isActive():
+                    self._viewer_pan_timer.start()
             return True
         if ctrl:
             if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
@@ -1557,20 +1716,6 @@ class MoveMakerWindow(QMainWindow):
             if Path(path).is_dir():
                 self.watcher.addPath(path)
 
-    def check_directories(self) -> None:
-        if self.stamp_pending:
-            return
-        self.stamp_pending = True
-        self.pool.start(DirectoryStampJob({self.root_dir, self.current_dir}, self.signals), 4)
-
-    def directory_stamps_finished(self, stamps: dict) -> None:
-        self.stamp_pending = False
-        changed = bool(self.directory_stamps) and stamps != self.directory_stamps
-        self.directory_stamps = stamps
-        if changed:
-            self.watch_timer.start()
-            self.update_watches()
-
     # ---[ Directory / Queue ]--- #
     def _apply_filter(self) -> None:
         self.entries = self.full_entries if self.show_dirs else [e for e in self.full_entries if not e[1]]
@@ -1613,8 +1758,6 @@ class MoveMakerWindow(QMainWindow):
         self.prefetch_viewer()
         self.reflow()
         self.update_watches()
-        self.directory_stamps.clear()
-        self.check_directories()
 
     def go_up(self) -> None:
         if self.current_dir != self.root_dir:
@@ -1978,24 +2121,11 @@ class MoveMakerWindow(QMainWindow):
             self.canvas.set_thumbnail(path, image)
 
     # ---[ Viewer ]--- #
-    def screen_size(self) -> QSize:
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            return QSize(1920, 1080)
-        rect, ratio = screen.geometry(), screen.devicePixelRatio()
-        return QSize(int(rect.width() * ratio), int(rect.height() * ratio))
-
-    def _viewer_target_size(self) -> QSize:
-        s = self.screen_size()
-        area = s.width() * s.height()
-        factor = min(2.0, (VIEWER_MAX_PIXELS / area) ** 0.5) if area > 0 else 2.0
-        return QSize(int(s.width() * factor), int(s.height() * factor))
-
     def queue_viewer_load(self, path: Path, key: tuple) -> None:
         if key in self.viewer_cache or key in self.viewer_pending:
             return
         self.viewer_pending.add(key)
-        self.pool.start(ViewerJob(path, key, self._viewer_target, self.signals), 10)
+        self.pool.start(ViewerJob(path, key, self.signals), 10)
 
     def prefetch_viewer(self) -> None:
         if self.file_queue:
@@ -2021,10 +2151,13 @@ class MoveMakerWindow(QMainWindow):
             self.viewer_active = True
         self.viewer_key = key
         image = self.viewer_cache.get(key)
+        full_resolution_cached = image is not None
         if image is None:
             image = self.thumbnail_cache.get(key)
         if image is not None:
             self.viewer.set_pixmap(QPixmap.fromImage(image))
+            if not full_resolution_cached:
+                self.viewer.show_message("Loading image...")
         else:
             self.viewer.show_message("Loading image...")
         self.queue_viewer_load(path, key)
@@ -2055,7 +2188,7 @@ class MoveMakerWindow(QMainWindow):
         self.viewer_pending.discard(key)
         if image.isNull():
             if self.viewer_active and self.viewer_key == key:
-                self.viewer.show_message("Unable to load image")
+                self.viewer.show_message("Unable to load image", preserve_image=False)
             return
         self.viewer_cache[key] = image
         self.viewer_cache.move_to_end(key)
@@ -2068,6 +2201,8 @@ class MoveMakerWindow(QMainWindow):
         if not self.viewer_active:
             return
         self.viewer_active = False
+        self._viewer_pan_timer.stop()
+        self._viewer_pan_keys.clear()
         self.viewer_key = None
         self.viewer.clear()
         self.viewer_window.hide()
@@ -2142,7 +2277,8 @@ class MoveMakerWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.thumb_timer.stop()
         self.watch_timer.stop()
-        self.poll_timer.stop()
+        self._viewer_pan_timer.stop()
+        self._viewer_pan_keys.clear()
         self.pool.clear()
         self.pool.waitForDone(500)
         self.log_sink.close()
@@ -2154,32 +2290,55 @@ class MoveMakerWindow(QMainWindow):
 
 
 # ---[ Config Discovery ]--- #
-def find_config() -> Path | None:
-    """Search multiple locations; returns None if no config exists."""
-    candidates: list[Path] = []
-    try:
-        candidates.append(Path(__file__).resolve().with_name("config.toml"))
-    except OSError:
-        pass
-    try:
-        candidates.append(Path.cwd() / "config.toml")
-    except OSError:
-        pass
-    try:
-        candidates.append(Path.home() / ".config" / "movemaker" / "config.toml")
-    except OSError:
-        pass
+def _user_config_candidates() -> list[Path]:
+    out: list[Path] = []
     if sys.platform == "win32":
         appdata = os.environ.get("APPDATA")
         if appdata:
-            candidates.append(Path(appdata) / "movemaker" / "config.toml")
+            out.append(Path(appdata) / "movemaker" / "config.toml")
     elif sys.platform == "darwin":
         try:
-            candidates.append(
-                Path.home() / "Library" / "Application Support" / "movemaker" / "config.toml"
-            )
+            out.append(Path.home() / "Library" / "Application Support" /
+                       "movemaker" / "config.toml")
         except OSError:
             pass
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        out.append(Path(xdg) / "movemaker" / "config.toml")
+    else:
+        try:
+            out.append(Path.home() / ".config" / "movemaker" / "config.toml")
+        except OSError:
+            pass
+    return out
+
+
+def _app_config_candidates() -> list[Path]:
+    try:
+        pkg_dir = Path(__file__).resolve().parent
+    except OSError:
+        return []
+    s = str(pkg_dir)
+    if "site-packages" in s or "dist-packages" in s:
+        return []
+    out: list[Path] = [pkg_dir / "config.toml"]
+    for up in (pkg_dir.parent, pkg_dir.parent.parent):
+        if up and up != pkg_dir and up.parent != up:  # valid ancestor, not fs root
+            candidate = up / "config.toml"
+            if candidate not in out:
+                out.append(candidate)
+    return out
+
+
+def find_config(cli_path: str | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if cli_path:
+        p = Path(cli_path).expanduser()
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        candidates.append(p)
+    candidates.extend(_user_config_candidates())
+    candidates.extend(_app_config_candidates())
     for candidate in candidates:
         try:
             if candidate.is_file():
@@ -2192,17 +2351,41 @@ def find_config() -> Path | None:
 # ---[ Main ]--- #
 def main() -> int:
     global CONFIG_FILE
-    CONFIG_FILE = find_config()
+    parser = argparse.ArgumentParser(
+        prog="movemaker",
+        description="Lightweight image and video organizer."
+    )
+    parser.add_argument(
+        "--config",
+        help="Path to config.toml (relative to CWD, or absolute). "
+             "Falls back to user config dir, then app dir."
+    )
+    try:
+        args, _ = parser.parse_known_args()
+    except SystemExit:
+        raise
+
+    CONFIG_FILE = find_config(args.config)
     if CONFIG_FILE is None:
-        print("No config.toml found in: script dir, CWD, or user config dir.")
-        print("Create one before running MoveMaker.")
+        searched = []
+        if args.config:
+            searched.append(f"--config {args.config}")
+        searched.append("user config dir")
+        searched.append("app dir")
+        print("No config.toml found.")
+        print("Searched: " + ", ".join(searched))
         return 1
+
     try:
         with CONFIG_FILE.open("rb") as file:
             config.full_config = tomllib.load(file)
         config.settings = config.full_config.get("settings", {}) or {}
         config.unit = str(config.settings.get("unit", "mb"))
-        config.controls = config.full_config["controls"]
+        config.controls = {"view": "v", "undo": "z", "stop": ",", "refresh": "r"}
+        controls_cfg = config.full_config.get("controls", {}) or {}
+        if not isinstance(controls_cfg, dict):
+            raise TypeError("'controls' must be a TOML table")
+        config.controls.update({str(k): str(v) for k, v in controls_cfg.items()})
         config.locations = config.full_config["locations"]
         config.source_dir = Path(config.locations["source_dir"]).expanduser().resolve()
         config.trash_dir = (Path(config.locations["trash_dir"]).expanduser().resolve()

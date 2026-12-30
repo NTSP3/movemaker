@@ -119,42 +119,13 @@ Example:
     enable = true
     logfile = "logs/"
 
-## Full example
+## Command-line
 
-    [settings]
-    unit = "kb"
-    collision_handling = true
-    collision_perm_del = false
+    movemaker
+    movemaker --config /path/to/config.toml
+    movemaker --config relative/path.toml
 
-    [controls]
-    view = "v"
-    undo = "z"
-    delete = "d"
-    stop = ","
-    refresh = "r"
-    directory_toggle = "/"
-    properties = "p"
-
-    [colors]
-    display = true
-
-    [colors.foreground]
-    undo = "light_green"
-    move = "purple"
-    delete = "light_red"
-    error = "bold_red"
-    properties = "bold_white"
-    a = "brown"
-
-    [colors.background]
-    error = "white"
-
-    [log]
-    enable = true
-    logfile = "logs/"
-
-    [locations]
-    source_dir = "/home/user/Pictures/"
-    trash_dir = "/home/user/Pictures/??DELETED/"
-    a = "/home/user/Pictures/Animals/"
-    b = "/home/user/Pictures/Birthdays/"
+`--config` may be relative (resolved against the process working
+directory) or absolute. If the given path does not exist, the normal
+fallback chain applies: user config dir, then app dir, then a fatal
+error printed to stderr (no GUI is started, no log is written).

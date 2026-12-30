@@ -3,6 +3,10 @@
 Fast, keyboard-driven image organizer with a dockable log panel.
 Built with PySide6. Runs on Linux, Windows, and macOS.
 
+## License
+
+GPLv3 or later. See `LICENSE.txt`.
+
 ## Install
 
     pip install movemaker
@@ -12,13 +16,36 @@ Or from source:
     pip install .
     movemaker
 
-You also need a `config.toml` file. MoveMaker searches, in order:
+## Running
 
-1. Next to the script/module (`movemaker.py`)
-2. Current working directory
-3. `~/.config/movemaker/config.toml` (Linux)
-4. `%APPDATA%/movemaker/config.toml` (Windows)
-5. `~/Library/Application Support/movemaker/config.toml` (macOS)
+    movemaker                    # console script (after pip install)
+    python -m movemaker          # module mode (same thing)
+    python -m movemaker --config PATH
+
+## Config
+
+You need a `config.toml` file. See `docs/config.md` for the full schema.
+
+Search order (first hit wins):
+
+1. `--config PATH` if given on the command line
+   (relative to the current working directory, or absolute)
+2. `~/.config/movemaker/config.toml` (Linux)
+   `%APPDATA%/movemaker/config.toml` (Windows)
+   `~/Library/Application Support/movemaker/config.toml` (macOS)
+3. `config.toml` next to the `movemaker` package directory
+   (source checkouts only; skipped when installed under `site-packages`)
+
+If none is found, MoveMaker prints an error to stderr and exits
+without opening the GUI and without writing logs.
+
+## Command-line
+
+    movemaker                    # auto-discover config.toml
+    movemaker --config PATH      # explicit path (relative to CWD or absolute)
+
+`--config` falls back to the user config dir, then the app dir, before
+erroring out.
 
 ## Optional external tools
 
@@ -29,7 +56,7 @@ You also need a `config.toml` file. MoveMaker searches, in order:
 
 ## Controls
 
-Configurable via `[controls]`. Defaults:
+Configurable via `[controls]` in `config.toml`. Defaults:
 
 | Action             | Key |
 |--------------------|-----|
@@ -53,6 +80,12 @@ edge to dock. Small buttons on the titlebar do the same.
 The panel has a block cursor you can navigate with arrow keys. Shift +
 arrow selects. PageUp / PageDown move by one page.
 
-## Config
+## Optional: log to disk
 
-See `docs/config.md` for the full schema.
+Enable via `[log]` in `config.toml`:
+
+    [log]
+    enable = true
+    logfile = "logs/"          # relative -> CWD; trailing / -> auto-named
+
+See `docs/config.md` for details.
