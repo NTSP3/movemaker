@@ -672,7 +672,10 @@ class TileCanvas(QWidget):
             self.owner.change_zoom(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
         else:
-            super().wheelEve# ---[ Fullscreen Viewer ]--- #
+            super().wheelEvent(event)
+
+
+# ---[ Fullscreen Viewer ]--- #
 class ImageViewer(QWidget):
     def __init__(self):
         super().__init__()
